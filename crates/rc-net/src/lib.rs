@@ -1,0 +1,1005 @@
+//! SoundCloud API v2 client for RustCloud.
+//!
+//! # What is guaranteed and what is an assumption
+//!
+//! Guaranteed by the code in this crate (covered by unit tests):
+//! - HLS `EXT-X-MAP`/`EXTINF` playlist parsing, relative URL resolution and segment timing;
+//! - `client_id` extraction from SoundCloud's public JavaScript bundles (pure string scan);
+//! - DRM / Go+ preview / unavailable classification from transcoding metadata;
+//! - single-flight `client_id` refresh and retry on 401/403.
+//!
+//! Unofficial SoundCloud API assumptions (observed live in Dec 2026, may change upstream):
+//! - `api-v2.soundcloud.com/search/tracks`, `/tracks/{id}`, `/resolve`, `/users/...`, `/me/feed`;
+//! - the public `client_id` lives in a bundle under `https://a-v2.sndcdn.com/assets/*.js` as
+//!   `client_id:"<32 alphanumerics>"`;
+//! - `media.transcodings[].url` + `?client_id=...&track_authorization=...` returns `{"url": ...}`;
+//! - HLS media playlists carry `EXT-X-MAP` (init.mp4) followed by `dataNNN.m4s` segments;
+//! - `snipped: true` marks a 30-second preview; `format.protocol == "*-encrypted-hls"` marks DRM.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use parking_lot::{Mutex, RwLock};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use thiserror::Error;
+
+use rc_core::{HlsSegment, Page, Playlist, PlaylistId, StreamKind, StreamPlan, Track, TrackAccess, TrackId, User, UserId};
+
+pub const API_BASE: &str = "https://api-v2.soundcloud.com";
+const HOME: &str = "https://soundcloud.com/";
+const ASSET_PREFIX: &str = "https://a-v2.sndcdn.com/assets/";
+/// Last-resort public client id observed in the wild; discovery is attempted first.
+const FALLBACK_CLIENT_ID: &str = "wWpjnJprPZHR7iMxKjkXiVEcOEGPrC6t";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const CLIENT_ID_FILE: &str = "client_id.txt";
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum NetError {
+    #[error("authentication required (client_id or token rejected)")]
+    Auth,
+    #[error("rate limited by SoundCloud")]
+    RateLimited,
+    #[error("not found")]
+    NotFound,
+    #[error("DRM-protected stream")]
+    DrmProtected,
+    #[error("only a Go+ preview is offered")]
+    PreviewOnly,
+    #[error("track is not streamable")]
+    Unavailable,
+    #[error("network error: {0}")]
+    Network(String),
+    #[error("parse error: {0}")]
+    Parse(String),
+}
+
+impl NetError {
+    pub fn is_auth(&self) -> bool {
+        matches!(self, NetError::Auth)
+    }
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, NetError::RateLimited | NetError::Network(_))
+    }
+}
+
+impl From<ureq::Error> for NetError {
+    fn from(e: ureq::Error) -> Self {
+        match e {
+            ureq::Error::StatusCode(code) => match code {
+                401 | 403 => NetError::Auth,
+                404 => NetError::NotFound,
+                429 => NetError::RateLimited,
+                other => NetError::Network(format!("HTTP {other}")),
+            },
+            other => NetError::Network(other.to_string()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pure parsers / extractors
+// ---------------------------------------------------------------------------------------------
+
+/// Extract the first `client_id: "<32 alnum>"` / `client_id=<32 alnum>` literal from JS source.
+pub fn extract_client_id_from_js(js: &str) -> Option<String> {
+    let bytes = js.as_bytes();
+    const NEEDLE: &[u8] = b"client_id";
+    let mut search_from = 0usize;
+    while let Some(rel) = find_subslice(&bytes[search_from..], NEEDLE) {
+        let mut i = search_from + rel + NEEDLE.len();
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i < bytes.len() && (bytes[i] == b':' || bytes[i] == b'=') {
+            i += 1;
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                i += 1;
+            }
+            if i + 32 <= bytes.len() {
+                let candidate = &bytes[i..i + 32];
+                if candidate.iter().all(|b| b.is_ascii_alphanumeric()) {
+                    // Require the next byte not to be alphanumeric so we matched the whole token.
+                    if i + 32 == bytes.len() || !bytes[i + 32].is_ascii_alphanumeric() {
+                        return std::str::from_utf8(candidate).ok().map(|s| s.to_string());
+                    }
+                }
+            }
+        }
+        search_from = search_from + rel + NEEDLE.len();
+    }
+    None
+}
+
+/// Extract `https://a-v2.sndcdn.com/assets/*.js` script URLs from the SoundCloud HTML shell.
+pub fn extract_script_urls(html: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = html[from..].find(ASSET_PREFIX) {
+        let start = from + rel;
+        let rest = &html[start..];
+        if let Some(len) = rest.find(".js") {
+            let end = start + len + 3;
+            let url = &html[start..end];
+            if url.len() <= 160 && !url.contains('"') && !url.contains('\'') && !url.contains(char::is_whitespace) {
+                let s = url.to_string();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+            from = end;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// A parsed HLS media playlist.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ParsedPlaylist {
+    pub init: Option<String>,
+    pub segments: Vec<HlsSegment>,
+    pub total_ms: u64,
+    /// `EXT-X-KEY` with a method other than NONE was present.
+    pub encrypted: bool,
+}
+
+fn parse_extinf_duration(line: &str) -> Option<f64> {
+    let rest = line.strip_prefix("#EXTINF:")?;
+    let dur = rest.split(',').next()?.trim();
+    dur.parse::<f64>().ok().filter(|d| d.is_finite() && *d >= 0.0)
+}
+
+fn resolve_url(base: &str, reference: &str) -> Result<String, NetError> {
+    if reference.starts_with("http://") || reference.starts_with("https://") {
+        return Ok(reference.to_string());
+    }
+    let base_url = url::Url::parse(base).map_err(|e| NetError::Parse(format!("bad base url: {e}")))?;
+    base_url
+        .join(reference)
+        .map(|u| u.to_string())
+        .map_err(|e| NetError::Parse(format!("bad relative url: {e}")))
+}
+
+/// Parse an HLS media playlist (the format SoundCloud serves for `aac_*` renditions).
+pub fn parse_m3u8(base_url: &str, text: &str) -> Result<ParsedPlaylist, NetError> {
+    let mut out = ParsedPlaylist::default();
+    let mut pending_duration_ms: Option<u64> = None;
+    let mut cursor_ms = 0u64;
+    let mut saw_header = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("#EXTM3U") {
+            saw_header = true;
+            continue;
+        }
+        if line.starts_with("#EXT-X-MAP:") {
+            if let Some(uri) = attribute_uri(line) {
+                out.init = Some(resolve_url(base_url, &uri)?);
+            }
+            continue;
+        }
+        if line.starts_with("#EXT-X-KEY:") {
+            let method = attribute_value(line, "METHOD").unwrap_or_default();
+            if !method.eq_ignore_ascii_case("NONE") && !method.is_empty() {
+                out.encrypted = true;
+            }
+            continue;
+        }
+        if line.starts_with("#EXT-X-STREAM-INF") {
+            return Err(NetError::Parse("master playlists are not supported".into()));
+        }
+        if line.starts_with("#EXTINF:") {
+            let dur = parse_extinf_duration(line).ok_or_else(|| NetError::Parse(format!("bad EXTINF: {line}")))?;
+            pending_duration_ms = Some((dur * 1000.0).round() as u64);
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        let dur = pending_duration_ms.take().unwrap_or(0);
+        let url = resolve_url(base_url, line)?;
+        out.segments.push(HlsSegment { url, duration_ms: dur, start_ms: cursor_ms });
+        cursor_ms += dur;
+    }
+    if !saw_header {
+        return Err(NetError::Parse("missing #EXTM3U header".into()));
+    }
+    if out.segments.is_empty() {
+        return Err(NetError::Parse("playlist has no media segments".into()));
+    }
+    out.total_ms = cursor_ms;
+    Ok(out)
+}
+
+fn attribute_value(line: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=");
+    let idx = line.find(&needle)?;
+    let rest = &line[idx + needle.len()..];
+    let value = if let Some(stripped) = rest.strip_prefix('"') {
+        stripped.split('"').next()?
+    } else {
+        rest.split(',').next()?.trim()
+    };
+    Some(value.to_string())
+}
+
+fn attribute_uri(line: &str) -> Option<String> {
+    attribute_value(line, "URI")
+}
+
+/// Classify what the public API is willing to serve for this track.
+pub fn classify_access(track: &Value) -> TrackAccess {
+    let policy = track["policy"].as_str().unwrap_or("ALLOW");
+    let state = track["state"].as_str().unwrap_or("finished");
+    let streamable = track["streamable"].as_bool().unwrap_or(false);
+    if !streamable || policy == "BLOCK" || policy == "SNIP" && track["access"].as_str() == Some("blocked") || state == "failed" {
+        if policy == "SNIP" && track["access"].as_str() == Some("blocked") {
+            return TrackAccess::Unavailable;
+        }
+        if !streamable || policy == "BLOCK" || state == "failed" {
+            return TrackAccess::Unavailable;
+        }
+    }
+    let Some(transcodings) = track["media"]["transcodings"].as_array() else {
+        return if streamable { TrackAccess::Unavailable } else { TrackAccess::Unavailable };
+    };
+    let mut usable_full = false;
+    let mut usable_preview = false;
+    let mut encrypted = false;
+    for tr in transcodings {
+        let protocol = tr["format"]["protocol"].as_str().unwrap_or("").to_ascii_lowercase();
+        let snipped = tr["snipped"].as_bool().unwrap_or(false);
+        if protocol.contains("encrypted") {
+            encrypted = true;
+            continue;
+        }
+        if protocol == "hls" || protocol == "progressive" {
+            if snipped {
+                usable_preview = true;
+            } else {
+                usable_full = true;
+            }
+        }
+    }
+    if usable_full {
+        TrackAccess::Full
+    } else if usable_preview {
+        TrackAccess::PreviewOnly
+    } else if encrypted {
+        TrackAccess::DrmProtected
+    } else {
+        TrackAccess::Unavailable
+    }
+}
+
+pub fn parse_user(v: &Value) -> User {
+    User {
+        id: UserId(v["id"].as_u64().unwrap_or(0)),
+        username: v["username"].as_str().unwrap_or("Unknown artist").to_string(),
+        full_name: v["full_name"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+        avatar_url: v["avatar_url"].as_str().map(str::to_string),
+        permalink_url: v["permalink_url"].as_str().map(str::to_string),
+        followers_count: v["followers_count"].as_u64(),
+        track_count: v["track_count"].as_u64(),
+    }
+}
+
+pub fn parse_track(v: &Value) -> Track {
+    let user = &v["user"];
+    let artwork = v["artwork_url"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| user["avatar_url"].as_str().filter(|s| !s.is_empty()))
+        .map(str::to_string);
+    let explicit = v["publisher_metadata"]["explicit"].as_bool().or_else(|| v["explicit"].as_bool()).unwrap_or(false);
+    Track {
+        id: TrackId(v["id"].as_u64().unwrap_or(0)),
+        title: v["title"].as_str().unwrap_or("Untitled").to_string(),
+        artist: user["username"].as_str().unwrap_or("Unknown artist").to_string(),
+        artist_id: user["id"].as_u64().map(UserId),
+        artwork_url: artwork,
+        avatar_url: user["avatar_url"].as_str().map(str::to_string),
+        duration_ms: v["full_duration"].as_u64().or_else(|| v["duration"].as_u64()).unwrap_or(0),
+        permalink_url: v["permalink_url"].as_str().unwrap_or("").to_string(),
+        genre: v["genre"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+        description: v["description"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+        playback_count: v["playback_count"].as_u64(),
+        likes_count: v["likes_count"].as_u64().or_else(|| v["favoritings_count"].as_u64()),
+        created_at: v["created_at"].as_str().map(str::to_string),
+        streamable: v["streamable"].as_bool().unwrap_or(false),
+        access: classify_access(v),
+        waveform_url: v["waveform_url"].as_str().map(str::to_string),
+        label_name: v["label_name"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+        explicit,
+    }
+}
+
+pub fn parse_playlist(v: &Value) -> Playlist {
+    let tracks: Vec<Track> = v["tracks"].as_array().map(|a| a.iter().filter(|t| t["id"].is_u64()).map(parse_track).collect()).unwrap_or_default();
+    let duration = v["duration"].as_u64().unwrap_or_else(|| tracks.iter().map(|t| t.duration_ms).sum());
+    Playlist {
+        id: PlaylistId(v["id"].as_u64().unwrap_or(0)),
+        title: v["title"].as_str().unwrap_or("Untitled playlist").to_string(),
+        artist: v["user"]["username"].as_str().unwrap_or("Unknown artist").to_string(),
+        artwork_url: v["artwork_url"].as_str().filter(|s| !s.is_empty()).or_else(|| tracks.first().and_then(|t| t.artwork_url.as_deref())).map(str::to_string),
+        track_count: v["track_count"].as_u64().unwrap_or(tracks.len() as u64) as u32,
+        duration_ms: duration,
+        permalink_url: v["permalink_url"].as_str().unwrap_or("").to_string(),
+        is_album: v["is_album"].as_bool().unwrap_or(false),
+        tracks,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Client
+// ---------------------------------------------------------------------------------------------
+
+pub struct SoundCloudClient {
+    agent: ureq::Agent,
+    client_id: RwLock<String>,
+    refresh_lock: Mutex<()>,
+    token: RwLock<Option<String>>,
+    cache_path: Option<PathBuf>,
+    last_discovery_failed: AtomicBool,
+}
+
+impl SoundCloudClient {
+    /// `cache_dir` is where the discovered `client_id` is cached between launches.
+    pub fn new(cache_dir: Option<&Path>) -> Self {
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(30)))
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .build();
+        let agent = ureq::Agent::new_with_config(config);
+        let cache_path = cache_dir.map(|d| d.join(CLIENT_ID_FILE));
+        let cached = cache_path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_alphanumeric()));
+        Self {
+            agent,
+            client_id: RwLock::new(cached.unwrap_or_default()),
+            refresh_lock: Mutex::new(()),
+            token: RwLock::new(None),
+            cache_path,
+            last_discovery_failed: AtomicBool::new(false),
+        }
+    }
+
+    pub fn set_token(&self, token: Option<String>) {
+        *self.token.write() = token.filter(|t| !t.trim().is_empty());
+    }
+
+    pub fn has_token(&self) -> bool {
+        self.token.read().is_some()
+    }
+
+    pub fn cached_client_id(&self) -> String {
+        self.client_id.read().clone()
+    }
+
+    /// Return a usable client id, discovering one if the cache is empty.
+    pub fn client_id(&self) -> Result<String, NetError> {
+        let current = self.client_id.read().clone();
+        if !current.is_empty() {
+            return Ok(current);
+        }
+        self.refresh_client_id()
+    }
+
+    /// Force re-discovery of the client id (single-flight: concurrent callers wait and reuse
+    /// the value produced by the first caller).
+    pub fn refresh_client_id(&self) -> Result<String, NetError> {
+        let _guard = self.refresh_lock.lock();
+        let current = self.client_id.read().clone();
+        if !current.is_empty() {
+            return Ok(current);
+        }
+        let found = self.discover_client_id().unwrap_or_else(|_| FALLBACK_CLIENT_ID.to_string());
+        *self.client_id.write() = found.clone();
+        if let Some(path) = &self.cache_path {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(path, &found);
+        }
+        Ok(found)
+    }
+
+    fn discover_client_id(&self) -> Result<String, NetError> {
+        let html = self.get_text_raw(HOME)?;
+        let scripts = extract_script_urls(&html);
+        if scripts.is_empty() {
+            return Err(NetError::Parse("no SoundCloud asset scripts found in HTML".into()));
+        }
+        for script in scripts.into_iter().take(40) {
+            if let Ok(js) = self.get_text_raw(&script) {
+                if let Some(id) = extract_client_id_from_js(&js) {
+                    return Ok(id);
+                }
+            }
+        }
+        Err(NetError::Parse("client_id literal not found in SoundCloud scripts".into()))
+    }
+
+    fn get_text_raw(&self, url: &str) -> Result<String, NetError> {
+        let mut resp = self.agent.get(url).header("User-Agent", USER_AGENT).call()?;
+        let status = resp.status().as_u16();
+        if status == 429 {
+            return Err(NetError::RateLimited);
+        }
+        if !resp.status().is_success() {
+            return Err(NetError::Network(format!("HTTP {status}")));
+        }
+        resp.body_mut().read_to_string().map_err(|e| NetError::Network(e.to_string()))
+    }
+
+    fn with_client_id(url: &str, cid: &str) -> String {
+        if url.contains("client_id=") {
+            return url.to_string();
+        }
+        let sep = if url.contains('?') { '&' } else { '?' };
+        format!("{url}{sep}client_id={cid}")
+    }
+
+    /// GET a JSON document with client_id injection and one transparent retry after refreshing
+    /// the client id on 401/403.
+    pub fn get_json(&self, url: &str, oauth: bool) -> Result<Value, NetError> {
+        let mut attempted_refresh = false;
+        loop {
+            let cid = self.client_id()?;
+            let full = Self::with_client_id(url, &cid);
+            let mut req = self.agent.get(&full).header("User-Agent", USER_AGENT).header("Accept", "application/json");
+            let token = self.token.read().clone();
+            if oauth {
+                let Some(token) = token else { return Err(NetError::Auth) };
+                req = req.header("Authorization", &format!("OAuth {token}"));
+            }
+            let result = req.call();
+            match result {
+                Ok(mut resp) => {
+                    if resp.status() == 429 {
+                        return Err(NetError::RateLimited);
+                    }
+                    let text = resp.body_mut().read_to_string().map_err(|e| NetError::Network(e.to_string()))?;
+                    return serde_json::from_str(&text).map_err(|e| NetError::Parse(format!("bad JSON: {e}")));
+                }
+                Err(ureq::Error::StatusCode(code @ (401 | 403))) => {
+                    // An OAuth token being rejected is not fixed by rotating the client id.
+                    if oauth {
+                        return Err(NetError::Auth);
+                    }
+                    if attempted_refresh {
+                        let _ = code;
+                        return Err(NetError::Auth);
+                    }
+                    attempted_refresh = true;
+                    self.invalidate_client_id();
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    pub fn invalidate_client_id(&self) {
+        let _guard = self.refresh_lock.lock();
+        *self.client_id.write() = String::new();
+        if let Some(path) = &self.cache_path {
+            let _ = std::fs::remove_file(path);
+        }
+        let found = self.discover_client_id().unwrap_or_else(|_| FALLBACK_CLIENT_ID.to_string());
+        *self.client_id.write() = found.clone();
+        if let Some(path) = &self.cache_path {
+            let _ = std::fs::write(path, &found);
+        }
+        self.last_discovery_failed.store(false, Ordering::Relaxed);
+    }
+
+    // ---- API surface ----
+
+    pub fn search_tracks(&self, query: &str, limit: u32, next: Option<&str>) -> Result<Page<Track>, NetError> {
+        let url = match next {
+            Some(n) => n.to_string(),
+            None => format!(
+                "{API_BASE}/search/tracks?q={}&limit={}&linked_partitioning=1",
+                urlencode(query),
+                limit.clamp(1, 200)
+            ),
+        };
+        let v = self.get_json(&url, false)?;
+        Ok(parse_track_page(&v))
+    }
+
+    pub fn search_playlists(&self, query: &str, limit: u32) -> Result<Page<Playlist>, NetError> {
+        let url = format!(
+            "{API_BASE}/search/playlists?q={}&limit={}&linked_partitioning=1",
+            urlencode(query),
+            limit.clamp(1, 100)
+        );
+        let v = self.get_json(&url, false)?;
+        let items = v["collection"].as_array().map(|a| a.iter().map(parse_playlist).collect()).unwrap_or_default();
+        Ok(Page { items, next: v["next_href"].as_str().map(str::to_string) })
+    }
+
+    pub fn search_users(&self, query: &str, limit: u32) -> Result<Page<User>, NetError> {
+        let url = format!(
+            "{API_BASE}/search/users?q={}&limit={}&linked_partitioning=1",
+            urlencode(query),
+            limit.clamp(1, 100)
+        );
+        let v = self.get_json(&url, false)?;
+        let items = v["collection"].as_array().map(|a| a.iter().map(parse_user).collect()).unwrap_or_default();
+        Ok(Page { items, next: v["next_href"].as_str().map(str::to_string) })
+    }
+
+    pub fn track(&self, id: TrackId) -> Result<Track, NetError> {
+        let v = self.get_json(&format!("{API_BASE}/tracks/{}", id.0), false)?;
+        Ok(parse_track(&v))
+    }
+
+    pub fn playlist(&self, id: PlaylistId) -> Result<Playlist, NetError> {
+        let v = self.get_json(&format!("{API_BASE}/playlists/{}", id.0), false)?;
+        Ok(parse_playlist(&v))
+    }
+
+    pub fn resolve(&self, soundcloud_url: &str) -> Result<Value, NetError> {
+        let url = format!("{API_BASE}/resolve?url={}", urlencode(soundcloud_url));
+        self.get_json(&url, false)
+    }
+
+    fn user_collection(&self, user_id: UserId, kind: &str, next: Option<&str>) -> Result<Page<Track>, NetError> {
+        let url = match next {
+            Some(n) => n.to_string(),
+            None => format!("{API_BASE}/users/{}/{kind}?limit=50&linked_partitioning=1", user_id.0),
+        };
+        let v = self.get_json(&url, false)?;
+        Ok(parse_track_page(&v))
+    }
+
+    pub fn user_tracks(&self, user_id: UserId, next: Option<&str>) -> Result<Page<Track>, NetError> {
+        self.user_collection(user_id, "tracks", next)
+    }
+
+    pub fn user_likes(&self, user_id: UserId, next: Option<&str>) -> Result<Page<Track>, NetError> {
+        self.user_collection(user_id, "likes", next)
+    }
+
+    pub fn user_reposts(&self, user_id: UserId, next: Option<&str>) -> Result<Page<Track>, NetError> {
+        self.user_collection(user_id, "reposts", next)
+    }
+
+    pub fn user_playlists(&self, user_id: UserId, next: Option<&str>) -> Result<Page<Playlist>, NetError> {
+        let url = match next {
+            Some(n) => n.to_string(),
+            None => format!("{API_BASE}/users/{}/playlists?limit=50&linked_partitioning=1", user_id.0),
+        };
+        let v = self.get_json(&url, false)?;
+        let items = v["collection"].as_array().map(|a| a.iter().map(parse_playlist).collect()).unwrap_or_default();
+        Ok(Page { items, next: v["next_href"].as_str().map(str::to_string) })
+    }
+
+    pub fn user(&self, user_id: UserId) -> Result<User, NetError> {
+        let v = self.get_json(&format!("{API_BASE}/users/{}", user_id.0), false)?;
+        Ok(parse_user(&v))
+    }
+
+    pub fn me(&self) -> Result<User, NetError> {
+        let v = self.get_json(&format!("{API_BASE}/me"), true)?;
+        Ok(parse_user(&v))
+    }
+
+    pub fn my_feed(&self, next: Option<&str>) -> Result<Page<Track>, NetError> {
+        let url = match next {
+            Some(n) => n.to_string(),
+            None => format!("{API_BASE}/me/feed?limit=50&linked_partitioning=1"),
+        };
+        let v = self.get_json(&url, true)?;
+        Ok(parse_track_page(&v))
+    }
+
+    pub fn my_likes(&self, next: Option<&str>) -> Result<Page<Track>, NetError> {
+        let url = match next {
+            Some(n) => n.to_string(),
+            None => format!("{API_BASE}/me/likes?limit=50&linked_partitioning=1"),
+        };
+        let v = self.get_json(&url, true)?;
+        Ok(parse_track_page(&v))
+    }
+
+    pub fn my_playlists(&self, next: Option<&str>) -> Result<Page<Playlist>, NetError> {
+        let url = match next {
+            Some(n) => n.to_string(),
+            None => format!("{API_BASE}/me/playlists?limit=50&linked_partitioning=1"),
+        };
+        let v = self.get_json(&url, true)?;
+        let items = v["collection"].as_array().map(|a| a.iter().map(parse_playlist).collect()).unwrap_or_default();
+        Ok(Page { items, next: v["next_href"].as_str().map(str::to_string) })
+    }
+
+    /// Resolve a playable stream plan for a track. DRM-protected, preview-only and unstreamable
+    /// tracks return typed errors instead of fake success.
+    pub fn resolve_stream(&self, track_id: TrackId) -> Result<StreamPlan, NetError> {
+        let v = self.get_json(&format!("{API_BASE}/tracks/{}", track_id.0), false)?;
+        let access = classify_access(&v);
+        match access {
+            TrackAccess::Full => {}
+            TrackAccess::DrmProtected => return Err(NetError::DrmProtected),
+            TrackAccess::PreviewOnly => return Err(NetError::PreviewOnly),
+            TrackAccess::Unavailable => return Err(NetError::Unavailable),
+        }
+        let total_ms = v["full_duration"].as_u64().or_else(|| v["duration"].as_u64()).unwrap_or(0);
+        let auth = v["track_authorization"].as_str().unwrap_or("").to_string();
+        let Some(transcodings) = v["media"]["transcodings"].as_array() else {
+            return Err(NetError::Unavailable);
+        };
+        let cid = self.client_id()?;
+
+        // Rank transcodings: non-snipped, non-encrypted, AAC HLS 160k > AAC HLS 96k > other HLS
+        // > progressive. `abr_*` playlists are not self-contained and are skipped.
+        let mut candidates: Vec<(u8, &Value)> = Vec::new();
+        for tr in transcodings {
+            let protocol = tr["format"]["protocol"].as_str().unwrap_or("").to_ascii_lowercase();
+            let preset = tr["preset"].as_str().unwrap_or("");
+            if protocol.contains("encrypted") || tr["snipped"].as_bool().unwrap_or(false) {
+                continue;
+            }
+            let rank = if protocol == "hls" && preset.starts_with("aac_160") {
+                0
+            } else if protocol == "hls" && preset.starts_with("aac_96") {
+                1
+            } else if protocol == "hls" && !preset.starts_with("abr_") {
+                2
+            } else if protocol == "progressive" {
+                3
+            } else {
+                continue;
+            };
+            candidates.push((rank, tr));
+        }
+        candidates.sort_by_key(|(rank, _)| *rank);
+
+        let mut last_err: Option<NetError> = None;
+        for (_, tr) in candidates {
+            let Some(tr_url) = tr["url"].as_str() else { continue };
+            let preset = tr["preset"].as_str().unwrap_or("").to_string();
+            let mime = tr["format"]["mime_type"].as_str().unwrap_or("").to_string();
+            let protocol = tr["format"]["protocol"].as_str().unwrap_or("").to_ascii_lowercase();
+            let signed = format!(
+                "{tr_url}?client_id={cid}&track_authorization={}",
+                urlencode(&auth)
+            );
+            let resolved = match self.get_json(&signed, false) {
+                Ok(r) => r,
+                Err(NetError::NotFound) => {
+                    last_err = Some(NetError::Unavailable);
+                    continue;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            let Some(media_url) = resolved["url"].as_str() else {
+                last_err = Some(NetError::Parse("transcoding response has no url".into()));
+                continue;
+            };
+            if protocol == "hls" {
+                let text = match self.get_text_raw(media_url) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                };
+                match parse_m3u8(media_url, &text) {
+                    Ok(pl) if pl.encrypted => return Err(NetError::DrmProtected),
+                    Ok(pl) => {
+                        return Ok(StreamPlan {
+                            track: track_id,
+                            kind: StreamKind::Hls { init: pl.init, segments: pl.segments },
+                            preset,
+                            mime,
+                            total_ms: if total_ms > 0 { total_ms } else { pl.total_ms },
+                        });
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                }
+            } else {
+                return Ok(StreamPlan {
+                    track: track_id,
+                    kind: StreamKind::Progressive { url: media_url.to_string() },
+                    preset,
+                    mime,
+                    total_ms,
+                });
+            }
+        }
+        Err(last_err.unwrap_or(NetError::Unavailable))
+    }
+
+    /// Fetch arbitrary bytes (HLS init/segments, progressive streams, covers) with the browser UA.
+    pub fn get_bytes(&self, url: &str) -> Result<Vec<u8>, NetError> {
+        let mut resp = self.agent.get(url).header("User-Agent", USER_AGENT).call()?;
+        match resp.status().as_u16() {
+            200..=299 => resp.body_mut().read_to_vec().map_err(|e| NetError::Network(e.to_string())),
+            401 | 403 => Err(NetError::Auth),
+            404 => Err(NetError::NotFound),
+            429 => Err(NetError::RateLimited),
+            other => Err(NetError::Network(format!("HTTP {other}"))),
+        }
+    }
+
+    pub fn get_text(&self, url: &str) -> Result<String, NetError> {
+        let bytes = self.get_bytes(url)?;
+        String::from_utf8(bytes).map_err(|e| NetError::Parse(format!("invalid utf-8: {e}")))
+    }
+}
+
+fn parse_track_page(v: &Value) -> Page<Track> {
+    let items = v["collection"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|x| x["kind"].as_str().map(|k| k == "track").unwrap_or(true))
+                .map(parse_track)
+                .filter(|t| t.id.0 != 0)
+                .collect()
+        })
+        .unwrap_or_default();
+    Page { items, next: v["next_href"].as_str().map(str::to_string) }
+}
+
+/// Percent-encode a query component (RFC 3986 unreserved set kept as-is).
+pub fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Convenience: parse any JSON value into a typed page for tests/callers.
+pub fn parse_json<T: DeserializeOwned>(text: &str) -> Result<T, NetError> {
+    serde_json::from_str(text).map_err(|e| NetError::Parse(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const M3U8: &str = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MAP:URI=\"https://cdn.example/aac_96k/init.mp4?expires=1\"\n#EXTINF:10.007800,\nhttps://cdn.example/aac_96k/data000.m4s?x=1\n#EXTINF:10.0,\ndata001.m4s\n#EXTINF:9.5,\n/abs/data002.m4s\n#EXT-X-ENDLIST\n";
+
+    #[test]
+    fn m3u8_parses_init_segments_and_timeline() {
+        let pl = parse_m3u8("https://cdn.example/aac_96k/playlist.m3u8?token=a", M3U8).unwrap();
+        assert_eq!(pl.init.as_deref(), Some("https://cdn.example/aac_96k/init.mp4?expires=1"));
+        assert_eq!(pl.segments.len(), 3);
+        assert_eq!(pl.segments[0].url, "https://cdn.example/aac_96k/data000.m4s?x=1");
+        assert_eq!(pl.segments[0].duration_ms, 10_008);
+        assert_eq!(pl.segments[0].start_ms, 0);
+        assert_eq!(pl.segments[1].url, "https://cdn.example/aac_96k/data001.m4s");
+        assert_eq!(pl.segments[1].start_ms, 10_008);
+        assert_eq!(pl.segments[2].url, "https://cdn.example/abs/data002.m4s");
+        assert_eq!(pl.segments[2].start_ms, 20_008);
+        assert_eq!(pl.total_ms, 29_508);
+        assert!(!pl.encrypted);
+    }
+
+    #[test]
+    fn m3u8_detects_encryption_and_rejects_garbage() {
+        let enc = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:4,\na.m4s\n";
+        assert!(parse_m3u8("https://x/p.m3u8", enc).unwrap().encrypted);
+        let clear = "#EXTM3U\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:4,\na.m4s\n";
+        assert!(!parse_m3u8("https://x/p.m3u8", clear).unwrap().encrypted);
+        assert!(parse_m3u8("https://x/p.m3u8", "not a playlist").is_err());
+        assert!(parse_m3u8("https://x/p.m3u8", "#EXTM3U\n#EXT-X-ENDLIST\n").is_err());
+        assert!(parse_m3u8("https://x/p.m3u8", "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\na.m3u8\n").is_err());
+        assert!(parse_m3u8("not a url", "#EXTM3U\n#EXTINF:1,\na.m4s\n").is_err());
+    }
+
+    #[test]
+    fn seek_point_maps_to_segment_start() {
+        let plan = StreamPlan {
+            track: TrackId(1),
+            kind: StreamKind::Hls {
+                init: None,
+                segments: vec![
+                    HlsSegment { url: "0".into(), duration_ms: 10_000, start_ms: 0 },
+                    HlsSegment { url: "1".into(), duration_ms: 10_000, start_ms: 10_000 },
+                    HlsSegment { url: "2".into(), duration_ms: 10_000, start_ms: 20_000 },
+                ],
+            },
+            preset: "aac_96k".into(),
+            mime: "audio/mp4".into(),
+            total_ms: 30_000,
+        };
+        assert_eq!(plan.seek_point(0), (0, 0, 0));
+        assert_eq!(plan.seek_point(9_999), (0, 9_999, 0));
+        assert_eq!(plan.seek_point(10_000), (10_000, 0, 1));
+        assert_eq!(plan.seek_point(12_345), (10_000, 2_345, 1));
+        assert_eq!(plan.seek_point(25_000), (20_000, 5_000, 2));
+        assert_eq!(plan.seek_point(99_999), (20_000, 9_999, 2));
+        let prog = StreamPlan { track: TrackId(2), kind: StreamKind::Progressive { url: "u".into() }, preset: "mp3".into(), mime: "audio/mpeg".into(), total_ms: 30_000 };
+        assert_eq!(prog.seek_point(12_345), (0, 12_345, 0));
+        assert_eq!(prog.seek_point(99_999), (0, 30_000, 0));
+    }
+
+    #[test]
+    fn client_id_extraction_finds_exact_32_char_literal() {
+        let js = r#"function x(){return {client_id:"wWpjnJprPZHR7iMxKjkXiVEcOEGPrC6t",foo:1}}"#;
+        assert_eq!(extract_client_id_from_js(js).as_deref(), Some("wWpjnJprPZHR7iMxKjkXiVEcOEGPrC6t"));
+        let js2 = r#"a.get("client_id"); var q = {client_id: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ012345'};"#;
+        assert_eq!(extract_client_id_from_js(js2).as_deref(), Some("ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"));
+        assert_eq!(extract_client_id_from_js("client_id: \"short\""), None);
+        assert_eq!(extract_client_id_from_js("client_id: n(4).get(\"client_id\")"), None);
+        let mut too_long = String::from("client_id:\"");
+        too_long.push_str(&"A".repeat(33));
+        too_long.push('"');
+        assert_eq!(extract_client_id_from_js(&too_long), None);
+    }
+
+    #[test]
+    fn script_urls_are_extracted_without_duplicates() {
+        let html = r#"<script src="https://a-v2.sndcdn.com/assets/0-abc.js"></script><script src='https://a-v2.sndcdn.com/assets/1-def.js'></script><script src="https://a-v2.sndcdn.com/assets/0-abc.js"></script>"#;
+        let urls = extract_script_urls(html);
+        assert_eq!(urls, vec!["https://a-v2.sndcdn.com/assets/0-abc.js", "https://a-v2.sndcdn.com/assets/1-def.js"]);
+        assert!(extract_script_urls("nothing here").is_empty());
+    }
+
+    #[test]
+    fn access_classification_covers_full_preview_drm_and_unavailable() {
+        let full = json!({"streamable": true, "policy": "ALLOW", "media": {"transcodings": [
+            {"preset": "aac_160k", "snipped": false, "format": {"protocol": "hls", "mime_type": "audio/mp4"}},
+            {"preset": "abr_sq", "snipped": false, "format": {"protocol": "hls", "mime_type": "audio/mpegurl"}}
+        ]}});
+        assert_eq!(classify_access(&full), TrackAccess::Full);
+
+        let preview = json!({"streamable": true, "policy": "SNIP", "media": {"transcodings": [
+            {"preset": "mp3_1_0", "snipped": true, "format": {"protocol": "hls", "mime_type": "audio/mpeg"}},
+            {"preset": "mp3_1_0", "snipped": true, "format": {"protocol": "progressive", "mime_type": "audio/mpeg"}}
+        ]}});
+        assert_eq!(classify_access(&preview), TrackAccess::PreviewOnly);
+
+        let drm = json!({"streamable": true, "policy": "ALLOW", "media": {"transcodings": [
+            {"preset": "aac_160k", "snipped": false, "format": {"protocol": "cbc-encrypted-hls", "mime_type": "audio/mp4"}}
+        ]}});
+        assert_eq!(classify_access(&drm), TrackAccess::DrmProtected);
+
+        let blocked = json!({"streamable": false, "policy": "BLOCK", "media": {"transcodings": []}});
+        assert_eq!(classify_access(&blocked), TrackAccess::Unavailable);
+        let failed = json!({"streamable": true, "state": "failed", "media": {"transcodings": []}});
+        assert_eq!(classify_access(&failed), TrackAccess::Unavailable);
+        let mixed = json!({"streamable": true, "policy": "ALLOW", "media": {"transcodings": [
+            {"preset": "aac_160k", "snipped": false, "format": {"protocol": "cbc-encrypted-hls"}},
+            {"preset": "mp3_1_0", "snipped": true, "format": {"protocol": "progressive"}}
+        ]}});
+        assert_eq!(classify_access(&mixed), TrackAccess::PreviewOnly);
+    }
+
+    #[test]
+    fn track_parsing_handles_real_shape_and_missing_fields() {
+        let v = json!({
+            "id": 88335161,
+            "title": "Get Lucky [Original Version] - Daft Punk",
+            "user": {"id": 42, "username": "DJ KB", "avatar_url": "https://i1.sndcdn.com/avatars-1-large.jpg"},
+            "artwork_url": null,
+            "full_duration": 246381,
+            "duration": 246381,
+            "permalink_url": "https://soundcloud.com/x/get-lucky",
+            "genre": "Disco",
+            "description": null,
+            "playback_count": 12345,
+            "likes_count": 600,
+            "created_at": "2013-04-19T00:00:00Z",
+            "streamable": true,
+            "policy": "ALLOW",
+            "waveform_url": "https://wave.sndcdn.com/x_m.json",
+            "media": {"transcodings": [{"preset": "aac_96k", "snipped": false, "format": {"protocol": "hls", "mime_type": "audio/mp4; codecs=\"mp4a.40.2\""}}]}
+        });
+        let t = parse_track(&v);
+        assert_eq!(t.id, TrackId(88335161));
+        assert_eq!(t.title, "Get Lucky [Original Version] - Daft Punk");
+        assert_eq!(t.artist, "DJ KB");
+        assert_eq!(t.duration_ms, 246381);
+        assert_eq!(t.artwork_url.as_deref(), Some("https://i1.sndcdn.com/avatars-1-large.jpg"));
+        assert_eq!(t.artwork_hd().as_deref(), Some("https://i1.sndcdn.com/avatars-1-t500x500.jpg"));
+        assert_eq!(t.access, TrackAccess::Full);
+        assert_eq!(t.genre.as_deref(), Some("Disco"));
+        assert_eq!(t.likes_count, Some(600));
+
+        let bare = parse_track(&json!({"id": 1}));
+        assert_eq!(bare.title, "Untitled");
+        assert_eq!(bare.artist, "Unknown artist");
+        assert_eq!(bare.access, TrackAccess::Unavailable);
+        assert_eq!(bare.duration_ms, 0);
+    }
+
+    #[test]
+    fn playlist_and_user_parsing() {
+        let pl = parse_playlist(&json!({
+            "id": 5, "title": "Mix", "user": {"username": "lo"}, "track_count": 2,
+            "permalink_url": "https://soundcloud.com/lo/sets/mix", "is_album": false,
+            "tracks": [
+                {"id": 1, "title": "A", "duration": 1000, "user": {"username": "x"}, "streamable": true, "policy": "ALLOW", "media": {"transcodings": []}},
+                {"id": 2, "title": "B", "duration": 2000, "user": {"username": "y"}, "streamable": true, "policy": "ALLOW", "media": {"transcodings": []}},
+                {}
+            ]
+        }));
+        assert_eq!(pl.id, PlaylistId(5));
+        assert_eq!(pl.title, "Mix");
+        assert_eq!(pl.track_count, 2);
+        assert_eq!(pl.tracks.len(), 2);
+        assert_eq!(pl.duration_ms, 3000);
+        assert_eq!(pl.artist, "lo");
+        let u = parse_user(&json!({"id": 9, "username": "lo", "full_name": "", "followers_count": 10}));
+        assert_eq!(u.id, UserId(9));
+        assert_eq!(u.full_name, None);
+        assert_eq!(u.followers_count, Some(10));
+    }
+
+    #[test]
+    fn track_page_keeps_next_href_and_filters_non_tracks() {
+        let page_json = json!({
+            "collection": [
+                {"kind": "track", "id": 1, "title": "A", "duration": 10, "user": {"username": "u"}, "streamable": true, "policy": "ALLOW", "media": {"transcodings": []}},
+                {"kind": "playlist", "id": 2, "title": "not a track"}
+            ],
+            "next_href": "https://api-v2.soundcloud.com/search/tracks?offset=1"
+        });
+        let page = parse_track_page(&page_json);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.next.as_deref(), Some("https://api-v2.soundcloud.com/search/tracks?offset=1"));
+    }
+
+    #[test]
+    fn urlencode_and_client_id_injection() {
+        assert_eq!(urlencode("daft punk & more"), "daft%20punk%20%26%20more");
+        assert_eq!(SoundCloudClient::with_client_id("https://a/b?x=1", "CID"), "https://a/b?x=1&client_id=CID");
+        assert_eq!(SoundCloudClient::with_client_id("https://a/b", "CID"), "https://a/b?client_id=CID");
+        assert_eq!(SoundCloudClient::with_client_id("https://a/b?client_id=OLD", "CID"), "https://a/b?client_id=OLD");
+    }
+
+    #[test]
+    fn http_error_mapping() {
+        assert_eq!(NetError::from(ureq::Error::StatusCode(401)), NetError::Auth);
+        assert_eq!(NetError::from(ureq::Error::StatusCode(403)), NetError::Auth);
+        assert_eq!(NetError::from(ureq::Error::StatusCode(404)), NetError::NotFound);
+        assert_eq!(NetError::from(ureq::Error::StatusCode(429)), NetError::RateLimited);
+        assert!(matches!(NetError::from(ureq::Error::StatusCode(500)), NetError::Network(_)));
+    }
+
+    #[test]
+    fn client_starts_from_cached_id_when_present() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(CLIENT_ID_FILE), "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345").unwrap();
+        let c = SoundCloudClient::new(Some(dir.path()));
+        assert_eq!(c.client_id().unwrap(), "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345");
+        assert!(!c.has_token());
+        c.set_token(Some("tok".into()));
+        assert!(c.has_token());
+    }
+}

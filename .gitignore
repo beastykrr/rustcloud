@@ -1,0 +1,25 @@
+# Build artefacts
+/target/
+**/target/
+
+# Scratch space: API probes, downloaded HLS samples, cargo check logs
+/.scratch/
+
+# Local editor / OS noise
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
+
+# Runtime data if ever created in-tree (portable mode)
+/data/
+*.log
+
+# Cargo
+**/*.rs.bk
+
+# Vendored third-party tooling / reference material, tracked elsewhere
+/context-mode/
+/frontend-design/
+/i18n-l10n/

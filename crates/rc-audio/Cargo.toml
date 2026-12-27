@@ -1,0 +1,15 @@
+[package]
+name = "rc-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lock-free audio engine, clickless DSP, cpal output and stream decoding"
+
+[dependencies]
+rc-core.workspace = true
+cpal.workspace = true
+symphonia.workspace = true
+rustfft.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true

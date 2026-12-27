@@ -1,0 +1,17 @@
+[package]
+name = "rc-player"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Playback coordinator: resolves streams, drives the decode pump and audio host"
+
+[dependencies]
+rc-core.workspace = true
+rc-audio.workspace = true
+rc-net.workspace = true
+rc-cache.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "rc-i18n"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Locale negotiation and message catalogs for RustCloud"
+
+[dependencies]
+unic-langid.workspace = true
+sys-locale.workspace = true
