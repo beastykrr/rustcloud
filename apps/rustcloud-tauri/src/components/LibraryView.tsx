@@ -289,9 +289,9 @@ export function LibraryView({
 
       {sub === 'likes' && (
         <section>
-          {!profile ? (
+          {!profile && <ConnectBanner onConnectProfile={onConnectProfile} />}
+          {!profile && likesTracks.length === 0 ? (
             <>
-              <ConnectBanner onConnectProfile={onConnectProfile} />
               <div className="block-head">
                 <h2 className="block-title">Популярное на SoundCloud</h2>
               </div>
@@ -315,6 +315,7 @@ export function LibraryView({
               <div className="lib-section-head">
                 <div className="lib-section-title-row">
                   <h2 className="block-title">Likes · {likesTracks.length}</h2>
+                  {profile && <>
                   <SyncIndicator active={libraryLoading} />
                   <button
                     type="button"
@@ -326,6 +327,7 @@ export function LibraryView({
                   >
                     <RefreshIcon size={14} />
                   </button>
+                  </>}
                   {filteredLikes.length !== likesTracks.length && (
                     <span className="block-sub lib-filter-count">
                       Показано: {filteredLikes.length}

@@ -24,6 +24,8 @@ interface PlayerBarProps {
   snapshot: Snapshot | null;
   currentTrack: Track | null;
   playing: boolean;
+  showVisualizer: boolean;
+  onToggleVisualizer: () => void;
   eqOpen: boolean;
   queueOpen: boolean;
   liked: boolean;
@@ -48,6 +50,8 @@ export function PlayerBar({
   snapshot,
   currentTrack,
   playing,
+  showVisualizer: showFft,
+  onToggleVisualizer,
   eqOpen,
   queueOpen,
   liked,
@@ -71,14 +75,10 @@ export function PlayerBar({
 
   const [dragMs, setDragMs] = useState<number | null>(null);
   const [vol, setVol] = useState(0.8);
-  const [showFft, setShowFft] = useState<boolean>(() => localStorage.getItem('rc-fft') !== 'off');
   const volEditing = useRef(false);
   const lastVol = useRef(0.8);
   const dragTrackId = useRef<number | null>(null);
 
-  useEffect(() => {
-    localStorage.setItem('rc-fft', showFft ? 'on' : 'off');
-  }, [showFft]);
 
   const snapVolume = snapshot?.volume ?? 0.8;
   useEffect(() => {
@@ -232,10 +232,12 @@ export function PlayerBar({
       }
     };
 
+    let inFlight = false;
     // ~24 FPS loop, only while playing and the window is visible. Zero IPC while hidden/paused.
     const tick = async () => {
       timer = 0;
-      if (cancelled || document.hidden) return;
+      if (cancelled || document.hidden || inFlight) return;
+      inFlight = true;
       try {
         const levels = await api.getFftBars();
         if (!cancelled && !document.hidden) {
@@ -244,6 +246,8 @@ export function PlayerBar({
         }
       } catch {
         // transient IPC errors are ignored; the next frame retries
+      } finally {
+        inFlight = false;
       }
       if (!cancelled && !document.hidden) timer = window.setTimeout(tick, 42);
     };
@@ -342,7 +346,7 @@ export function PlayerBar({
           data-tip={showFft ? 'Скрыть визуализатор' : 'Показать визуализатор'}
           aria-label="Мини-визуализатор спектра"
           aria-pressed={showFft}
-          onClick={() => setShowFft((value) => !value)}
+          onClick={onToggleVisualizer}
         >
           <BarsIcon size={14} />
         </button>

@@ -80,6 +80,11 @@ pub struct AppStateDto {
     pub oauth_token: Option<String>,
     /// Hide the window into the system tray instead of exiting on close.
     pub minimize_to_tray: bool,
+    pub unload_webview_in_tray: bool,
+    pub hardware_acceleration: bool,
+    pub auto_skip_unavailable: bool,
+    pub sync_play_history: bool,
+    pub show_visualizer: bool,
 }
 
 impl Default for AppStateDto {
@@ -93,6 +98,11 @@ impl Default for AppStateDto {
             eq: EqState::default(),
             oauth_token: None,
             minimize_to_tray: true,
+            unload_webview_in_tray: true,
+            hardware_acceleration: false,
+            auto_skip_unavailable: true,
+            sync_play_history: false,
+            show_visualizer: true,
         }
     }
 }
@@ -131,6 +141,20 @@ fn normalize_base_mode(mode: &str) -> String {
     }
 }
 
+impl ThemeSettings {
+    pub fn sanitize(&mut self) {
+        self.tint_strength = self.tint_strength.min(100);
+        self.base_mode = normalize_base_mode(&self.base_mode);
+        self.seed_color = valid_hex_color(&self.seed_color).unwrap_or_else(|| DEFAULT_SEED.into());
+        let trimmed_css = self.custom_css_name.trim().to_string();
+        self.custom_css_name = if trimmed_css.to_ascii_lowercase().ends_with(".css") {
+            trimmed_css
+        } else {
+            String::new()
+        };
+    }
+}
+
 impl AppStateDto {
     /// Clamp lengths and numeric ranges, drop malformed entries and normalise theme enums.
     pub fn sanitize(&mut self) {
@@ -149,15 +173,7 @@ impl AppStateDto {
         }
         self.volume = self.volume.clamp(0.0, 2.0);
 
-        self.theme.tint_strength = self.theme.tint_strength.min(100);
-        self.theme.base_mode = normalize_base_mode(&self.theme.base_mode);
-        self.theme.seed_color = valid_hex_color(&self.theme.seed_color).unwrap_or_else(|| DEFAULT_SEED.into());
-        let trimmed_css = self.theme.custom_css_name.trim().to_string();
-        self.theme.custom_css_name = if trimmed_css.to_ascii_lowercase().ends_with(".css") {
-            trimmed_css
-        } else {
-            String::new()
-        };
+        self.theme.sanitize();
 
         self.oauth_token = sanitize_oauth_token(self.oauth_token.as_deref());
 
@@ -198,6 +214,11 @@ pub fn load_settings(paths: &AppPaths) -> AppStateDto {
 }
 
 static SETTINGS_SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Preserve legacy IPC shape, but persist only the authoritative native state.
+pub fn save_ui_checkpoint(paths: &AppPaths, current: &AppStateDto, _snapshot: AppStateDto) -> Result<(), String> {
+    save_settings(paths, current)
+}
 
 /// Atomically persist `settings.json`: write `settings.json.tmp` next to it, fsync, then rename
 /// over the target (retrying briefly for transient Windows sharing violations).
@@ -263,6 +284,56 @@ mod tests {
     }
 
     #[test]
+    fn old_settings_keep_safe_defaults_for_new_preferences() {
+        let state: AppStateDto = serde_json::from_str(r#"{"minimize_to_tray":false,"volume":0.25}"#).unwrap();
+        assert!(!state.minimize_to_tray && state.unload_webview_in_tray);
+        assert!(!state.hardware_acceleration && !state.sync_play_history);
+        assert!(state.auto_skip_unavailable && state.show_visualizer);
+        assert_eq!(state.volume, 0.25);
+    }
+
+    #[test]
+    fn stale_ui_state_cannot_revert_backend_account_or_narrow_settings() {
+        let live = AppStateDto {
+            profile: Some(ProfileRef { username: "current".into(), user_id: 2, avatar_url: None }),
+            oauth_token: Some("current-token".into()),
+            theme: ThemeSettings { base_mode: "light".into(), ..Default::default() },
+            hardware_acceleration: true,
+            volume: 0.65,
+            eq: EqState { enabled: false, gains: [1.0; 10] },
+            history: vec![entry(1, 5)],
+            local_likes: vec![track(1)],
+            ..Default::default()
+        };
+        let stale = AppStateDto {
+            profile: Some(ProfileRef { username: "stale".into(), user_id: 1, avatar_url: None }),
+            volume: 0.25,
+            eq: EqState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        let dir = std::env::temp_dir().join(format!("rc-tauri-checkpoint-test-{}", std::process::id()));
+        let paths = AppPaths {
+            root: dir.clone(), config_dir: dir.join("config"), data_dir: dir.join("data"),
+            cache_dir: dir.join("cache"), themes_dir: dir.join("themes"),
+            plugins_dir: dir.join("plugins"), lyrics_dir: dir.join("lyrics"),
+            logs_dir: dir.join("logs"), portable: false,
+        };
+        save_ui_checkpoint(&paths, &live, stale).unwrap();
+        let live = load_settings(&paths);
+        let _ = fs::remove_file(settings_path(&paths));
+        let _ = fs::remove_dir(&dir);
+        assert_eq!(live.profile.as_ref().unwrap().user_id, 2);
+        assert_eq!(live.oauth_token.as_deref(), Some("current-token"));
+        assert_eq!(live.theme.base_mode, "light");
+        assert!(live.hardware_acceleration);
+        assert_eq!(live.history.len(), 1);
+        assert_eq!(live.local_likes.len(), 1);
+        assert_eq!(live.volume, 0.65);
+        assert!(!live.eq.enabled);
+        assert_eq!(live.eq.gains, [1.0; 10]);
+    }
+
+    #[test]
     fn sanitize_clamps_and_dedupes() {
         let mut state = AppStateDto {
             profile: Some(ProfileRef {
@@ -286,6 +357,7 @@ mod tests {
             },
             oauth_token: Some("  bad token \n".into()),
             minimize_to_tray: false,
+            ..Default::default()
         };
         state.sanitize();
         assert_eq!(state.oauth_token, None);
@@ -346,6 +418,11 @@ mod tests {
         };
         state.oauth_token = Some("  oauth-token_123  ".into());
         state.minimize_to_tray = false;
+        state.unload_webview_in_tray = false;
+        state.hardware_acceleration = true;
+        state.auto_skip_unavailable = false;
+        state.sync_play_history = true;
+        state.show_visualizer = false;
         state.sanitize();
         save_settings(&paths, &state).unwrap();
         assert!(!paths.root.join("settings.json.tmp").exists());
@@ -361,6 +438,11 @@ mod tests {
         let raw: serde_json::Value = serde_json::from_slice(&fs::read(settings_path(&paths)).unwrap()).unwrap();
         assert_eq!(raw["oauth_token"], "oauth-token_123");
         assert_eq!(raw["minimize_to_tray"], false);
+        assert_eq!(raw["unload_webview_in_tray"], false);
+        assert_eq!(raw["hardware_acceleration"], true);
+        assert_eq!(raw["auto_skip_unavailable"], false);
+        assert_eq!(raw["sync_play_history"], true);
+        assert_eq!(raw["show_visualizer"], false);
         assert_eq!(raw["theme"]["baseMode"], "amoled");
         assert_eq!(raw["theme"]["seedColor"], "#A855F7");
         assert_eq!(raw["theme"]["tintStrength"], 12);

@@ -115,6 +115,8 @@ pub enum Command {
 
     /// Switch output device (`None` = default). Playback resumes at the saved position.
     SetDevice(Option<String>),
+    /// Skip unavailable/protected entries without bypassing access restrictions.
+    SetAutoSkipUnavailable(bool),
     /// Ask for the current device list; the result arrives as [`PlayerEventOut::Devices`].
     ListDevices,
 
@@ -361,6 +363,7 @@ struct Coordinator {
     pending_eof: Option<Generation>,
     /// Consecutive unplayable-track skips since the last successful open (fuse at 3).
     consecutive_failures: u32,
+    auto_skip_unavailable: bool,
     pump_rx: Receiver<PumpDone>,
     pump_tx: Sender<PumpDone>,
     devices: Vec<DeviceInfo>,
@@ -400,6 +403,7 @@ impl Coordinator {
             current_abort: None,
             pending_eof: None,
             consecutive_failures: 0,
+            auto_skip_unavailable: true,
             pump_rx,
             pump_tx,
             devices,
@@ -649,6 +653,7 @@ impl Coordinator {
                 self.snapshot.set_repeat(mode);
                 self.snapshot.set_next(self.queue.peek_next(true));
             }
+            Command::SetAutoSkipUnavailable(on) => self.auto_skip_unavailable = on,
             Command::SetDevice(id) => {
                 if let Some(host) = &self.host {
                     host.send(HostCommand::Open { device_id: id });
@@ -869,7 +874,7 @@ impl Coordinator {
                 self.audio.params.set_playing(false);
                 self.fail_ui(message, retryable);
 
-                if matches!(failure, crate::Failure::DrmProtected | crate::Failure::Unavailable) {
+                if self.auto_skip_unavailable && matches!(failure, crate::Failure::DrmProtected | crate::Failure::Unavailable) {
                     self.consecutive_failures += 1;
                     if self.consecutive_failures < 3 {
                         match self.queue.advance(true) {
@@ -969,6 +974,7 @@ impl Coordinator {
         }
         self.host = Some(host);
         if let Some(error) = open_failed {
+            self.snapshot.set_device(None);
             self.fail_ui(error, true);
         }
         if let Some(status) = opened {
@@ -980,6 +986,10 @@ impl Coordinator {
             self.dispatch(PlayerEvent::DeviceRebound);
         }
         if let Some(error) = lost {
+            // An output that has genuinely disappeared must not remain listed as active.
+            if !self.audio.is_open() {
+                self.snapshot.set_device(None);
+            }
             let position = self.position_ms;
             self.dispatch(PlayerEvent::DeviceLost {
                 cause: RebindCause::DeviceLost,
@@ -1350,6 +1360,29 @@ mod tests {
         assert_eq!(snap.current, None);
         assert!(!snap.playing);
         assert!(snap.error.is_some());
+        player.shutdown();
+    }
+
+    #[test]
+    fn disabled_auto_skip_leaves_failed_entry_selected() {
+        let player = Player::start(PlayerConfig::headless()).unwrap();
+        let handle = player.handle();
+        handle.send(Command::SetAutoSkipUnavailable(false));
+        handle.play_context(vec![
+            Arc::new(crate::UnavailableSource::new("one", "drm-protected", 1000)),
+            Arc::new(crate::UnavailableSource::new("two", "unavailable", 1000)),
+        ], 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut failed = false;
+        while Instant::now() < deadline {
+            if matches!(handle.recv_timeout(Duration::from_millis(100)), Some(PlayerEventOut::Failed { .. })) {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed);
+        assert_eq!(handle.snapshot().current, Some(0));
+        assert!(!handle.snapshot().playing);
         player.shutdown();
     }
 

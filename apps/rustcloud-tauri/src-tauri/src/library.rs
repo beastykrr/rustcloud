@@ -2,13 +2,13 @@
 //! waveforms, OAuth account handling, discover feed and artwork colour extraction.
 
 use rc_core::{Comment, CommentsPage, Playlist, PlaylistId, Track, TrackAccess, TrackId, UserId};
-use rc_net::{NetError, SoundCloudClient};
+use rc_net::{HomeShelf, NetError, SoundCloudClient};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tauri::{Emitter, State};
 
-use crate::state::{sanitize_oauth_token, save_settings, ProfileRef};
+use crate::state::{sanitize_oauth_token, ProfileRef};
 use crate::{color, AppState};
 
 const FOLLOWINGS_LIMIT: usize = 24;
@@ -48,6 +48,16 @@ pub struct HomeDataDto {
     pub recommendations: Vec<Track>,
     pub mixes: Vec<Playlist>,
     pub playlists: Vec<Playlist>,
+    pub shelves: Vec<HomeShelf>,
+    pub new_tracks_artists: Vec<ProfileDto>,
+    pub suggested_artists: Vec<ProfileDto>,
+    pub warnings: Vec<String>,
+    #[serde(skip)]
+    profile_id: Option<u64>,
+    #[serde(skip)]
+    authenticated: bool,
+    #[serde(skip)]
+    fetched_at: std::time::Instant,
 }
 
 /// FIFO-capped artwork colour cache (at most [`COLOR_CACHE_MAX`] entries).
@@ -111,16 +121,11 @@ fn net_error(context: &str, err: NetError) -> String {
 /// frontend once so it can show the expiry notice without retrying the dead token in a loop.
 pub fn expire_oauth(state: &AppState, app: &tauri::AppHandle) {
     let had_token = state.client.has_token() || state.client.oauth_token().is_some();
-    let snapshot = {
-        let mut settings = state.settings.lock();
-        let had_setting = settings.oauth_token.take().is_some();
-        let snapshot = had_setting.then(|| settings.clone());
-        (had_setting, snapshot)
-    };
-    let (had_setting, snapshot) = snapshot;
+    let had_setting = state.settings.lock().oauth_token.take().is_some();
     state.client.set_token(None);
-    if let Some(snapshot) = snapshot {
-        let _ = save_settings(&state.paths, &snapshot);
+    state.invalidate_home();
+    if had_setting {
+        let _ = state.persist_settings();
     }
     if had_token || had_setting {
         let _ = app.emit("oauth-expired", ());
@@ -422,16 +427,16 @@ pub async fn connect_profile(
         return Err("Профиль SoundCloud не найден".into());
     }
 
-    let snapshot = {
+    {
         let mut settings = state.settings.lock();
         settings.profile = Some(ProfileRef {
             username: dto.username.clone(),
             user_id: dto.id,
             avatar_url: dto.avatar_url.clone(),
         });
-        settings.clone()
-    };
-    save_settings(&state.paths, &snapshot)?;
+    }
+    state.invalidate_home();
+    state.persist_settings()?;
     Ok(dto)
 }
 
@@ -658,7 +663,7 @@ pub async fn login_oauth(
         state.client.set_token(previous);
         return Err("SoundCloud не вернул профиль для этого токена".into());
     }
-    let snapshot = {
+    {
         let mut settings = state.settings.lock();
         settings.oauth_token = Some(clean);
         settings.profile = Some(ProfileRef {
@@ -666,9 +671,9 @@ pub async fn login_oauth(
             user_id: dto.id,
             avatar_url: dto.avatar_url.clone(),
         });
-        settings.clone()
-    };
-    save_settings(&state.paths, &snapshot)?;
+    }
+    state.invalidate_home();
+    state.persist_settings()?;
     Ok(account_status(&state))
 }
 
@@ -676,24 +681,17 @@ pub async fn login_oauth(
 #[tauri::command]
 pub fn logout_oauth(state: State<'_, AppState>) -> Result<AccountStatusDto, String> {
     state.client.set_token(None);
-    let snapshot = {
-        let mut settings = state.settings.lock();
-        settings.oauth_token = None;
-        settings.clone()
-    };
-    save_settings(&state.paths, &snapshot)?;
+    state.settings.lock().oauth_token = None;
+    state.invalidate_home();
+    state.persist_settings()?;
     Ok(account_status(&state))
 }
 
 /// Enable/disable hiding into the system tray on window close.
 #[tauri::command]
 pub fn set_minimize_to_tray(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
-    let snapshot = {
-        let mut settings = state.settings.lock();
-        settings.minimize_to_tray = enabled;
-        settings.clone()
-    };
-    save_settings(&state.paths, &snapshot)
+    state.settings.lock().minimize_to_tray = enabled;
+    state.persist_settings()
 }
 
 /// Open an `https://soundcloud.com/...` URL in the system browser.
@@ -760,119 +758,111 @@ pub async fn get_discover_tracks(state: State<'_, AppState>) -> Result<Vec<Track
     Ok(tracks)
 }
 
-/// Load the Home feeds once per session: chart/stream, recommendations from genre searches and
-/// SoundCloud search results for mixes/playlists. Cached in `AppState::home`.
+/// Personalized metadata only: cache successful responses for the current profile briefly.
 #[tauri::command]
 pub async fn get_home_data(
     state: State<'_, AppState>,
     force: Option<bool>,
 ) -> Result<HomeDataDto, String> {
+    let (profile_id, mut likes) = {
+        let settings = state.settings.lock();
+        (settings.profile.as_ref().map(|profile| profile.user_id), settings.local_likes.clone())
+    };
+    let token_at_start = state.client.oauth_token();
+    let authenticated = state.client.has_token();
+    let epoch = state.home_epoch.load(std::sync::atomic::Ordering::Acquire);
     if !force.unwrap_or(false) {
         if let Some(cached) = state.home.lock().clone() {
-            if !cached.trending.is_empty() || !cached.recommendations.is_empty() || !cached.mixes.is_empty() {
+            if cached.profile_id == profile_id
+                && cached.authenticated == authenticated
+                && cached.fetched_at.elapsed() < std::time::Duration::from_secs(if cached.warnings.is_empty() { 120 } else { 30 })
+            {
                 return Ok(cached);
             }
         }
     }
+    let mut followings = Vec::new();
+    let mut playlists = Vec::new();
+    if let Some(cached) = profile_id.and_then(|id| load_library_cache(&state, id)) {
+        let mut seen: HashSet<_> = likes.iter().map(|track| track.id).collect();
+        likes.extend(cached.likes.into_iter().filter(|track| seen.insert(track.id)));
+        followings = cached.followings.into_iter().map(|user| rc_core::User {
+            id: UserId(user.id), username: user.username, avatar_url: user.avatar_url,
+            full_name: None, permalink_url: None, followers_count: user.followers_count,
+            track_count: user.track_count,
+        }).collect();
+        playlists = cached.playlists.into_iter().take(12).collect();
+    }
     let client = state.client.clone();
-    let data = tauri::async_runtime::spawn_blocking(move || {
-        let mut trending: Vec<Track> = Vec::new();
-        let mut recommendations: Vec<Track> = Vec::new();
-        let mut mixes: Vec<Playlist> = Vec::new();
-        let mut playlists: Vec<Playlist> = Vec::new();
-        let mut seen_trending: HashSet<u64> = HashSet::new();
-        let mut seen_tracks: HashSet<u64> = HashSet::new();
-        let mut seen_playlists: HashSet<u64> = HashSet::new();
-
-        if let Ok(chart) = client.chart_trending(32) {
-            for track in chart {
-                if track.id.0 != 0
-                    && track.access != TrackAccess::Unavailable
-                    && seen_trending.insert(track.id.0)
-                {
-                    trending.push(track);
-                }
-            }
-            trending.truncate(24);
-        }
-        for query in ["electronic", "chill", "hip-hop", "synthwave"] {
-            if recommendations.len() >= 24 {
-                break;
-            }
-            if let Ok(page) = client.search_tracks(query, 12, None) {
-                for track in page.items {
-                    if track.id.0 != 0
-                        && track.access != TrackAccess::Unavailable
-                        && seen_tracks.insert(track.id.0)
-                    {
-                        recommendations.push(track);
-                    }
-                }
-            }
-        }
-        recommendations.truncate(24);
-
-        let mut push_playlist = |out: &mut Vec<Playlist>, playlist: Playlist| {
-            if playlist.id.0 == 0 || !seen_playlists.insert(playlist.id.0) {
-                return;
-            }
-            out.push(playlist);
+    let mut data = tauri::async_runtime::spawn_blocking(move || {
+        let feed = client.home_feed(profile_id.map(UserId), &likes, &followings);
+        let recommendations = feed.shelves.iter()
+            .find(|shelf| shelf.title.to_ascii_lowercase().contains("more of what you like"))
+            .map(|shelf| shelf.tracks.clone()).unwrap_or_default();
+        let trending = if profile_id.is_none() && !authenticated && feed.shelves.is_empty() {
+            client.chart_trending(12).unwrap_or_default()
+        } else {
+            Vec::new()
         };
-        for query in ["mix", "chill mix", "phonk mix"] {
-            if mixes.len() >= 12 {
-                break;
-            }
-            if let Ok(page) = client.search_playlists(query, 6) {
-                for playlist in page.items {
-                    push_playlist(&mut mixes, playlist);
-                }
-            }
-        }
-        for query in ["playlist", "electronic", "lo-fi"] {
-            if playlists.len() >= 12 {
-                break;
-            }
-            if let Ok(page) = client.search_playlists(query, 6) {
-                for playlist in page.items {
-                    push_playlist(&mut playlists, playlist);
-                }
-            }
-        }
-        mixes.truncate(12);
-        playlists.truncate(12);
-
         HomeDataDto {
-            trending,
-            recommendations,
-            mixes,
-            playlists,
+            trending, recommendations, mixes: Vec::new(), playlists,
+            shelves: feed.shelves,
+            new_tracks_artists: feed.new_tracks_artists.into_iter().map(profile_dto).collect(),
+            suggested_artists: feed.suggested_artists.into_iter().map(profile_dto).collect(),
+            warnings: feed.warnings,
+            profile_id, authenticated, fetched_at: std::time::Instant::now(),
         }
     })
     .await
     .map_err(|e| format!("Не удалось загрузить главную: {e}"))?;
-
-    if data.trending.is_empty()
-        && data.recommendations.is_empty()
-        && data.mixes.is_empty()
-        && data.playlists.is_empty()
-    {
-        return Err("Не удалось загрузить подборки SoundCloud".into());
-    }
-    let mut data = data;
-    for track in &mut data.trending {
-        upgrade_track(track);
-    }
-    for track in &mut data.recommendations {
-        upgrade_track(track);
-    }
-    for playlist in &mut data.mixes {
-        compact_home_playlist(playlist);
-    }
     for playlist in &mut data.playlists {
         compact_home_playlist(playlist);
     }
-    *state.home.lock() = Some(data.clone());
+    for shelf in &mut data.shelves {
+        for playlist in &mut shelf.playlists {
+            compact_home_playlist(playlist);
+        }
+    }
+    // A slow response from an earlier login must never populate the current account's cache.
+    let current_profile = state.settings.lock().profile.as_ref().map(|profile| profile.user_id);
+    if current_profile != profile_id || state.client.oauth_token() != token_at_start || state.client.has_token() != authenticated {
+        return Err("Профиль изменился во время загрузки главной. Обновите страницу.".into());
+    }
+    let mut cached = state.home.lock();
+    if state.home_epoch.load(std::sync::atomic::Ordering::Acquire) != epoch {
+        return Err("Данные главной изменились. Обновите страницу.".into());
+    }
+    if !data.shelves.is_empty() || !data.trending.is_empty() || !data.suggested_artists.is_empty() || !data.new_tracks_artists.is_empty() {
+        *cached = Some(data.clone());
+    }
     Ok(data)
+}
+
+/// Load ordered metadata for a SoundCloud system mix; playback remains an explicit UI action.
+#[tauri::command]
+pub async fn get_home_mix_tracks(state: State<'_, AppState>, ids: Vec<u64>) -> Result<Vec<Track>, String> {
+    if ids.is_empty() || ids.len() > 50 || ids.contains(&0) {
+        return Err("Некорректный список треков подборки".into());
+    }
+    let client = state.client.clone();
+    tauri::async_runtime::spawn_blocking(move || client.home_mix_tracks(&ids))
+        .await
+        .map_err(|e| format!("Не удалось загрузить подборку: {e}"))?
+        .map_err(|e| net_error("Не удалось загрузить подборку", e))
+}
+
+/// Open an artist by its exact ID rather than an ambiguous search by display name.
+#[tauri::command]
+pub async fn get_artist_tracks(state: State<'_, AppState>, artist_id: u64) -> Result<Vec<Track>, String> {
+    if artist_id == 0 {
+        return Err("Некорректный идентификатор артиста".into());
+    }
+    let client = state.client.clone();
+    tauri::async_runtime::spawn_blocking(move || client.user_tracks(UserId(artist_id), None))
+        .await
+        .map_err(|e| format!("Не удалось загрузить артиста: {e}"))?
+        .map(|page| page.items)
+        .map_err(|e| net_error("Не удалось загрузить артиста", e))
 }
 
 /// Download the artwork (cached per URL in memory, at most 128 entries), decode JPEG/PNG

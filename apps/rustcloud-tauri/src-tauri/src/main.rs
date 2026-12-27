@@ -17,11 +17,11 @@ use rc_player::{
     UnavailableSource,
 };
 use serde::Serialize;
-use tauri::menu::{Menu, MenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State};
 
+mod cache_admin;
 mod color;
+mod tray_lifecycle;
 mod library;
 mod state;
 
@@ -100,11 +100,25 @@ struct AppState {
     color_cache: Mutex<library::ColorCache>,
     discover: Mutex<Option<Vec<Track>>>,
     home: Mutex<Option<library::HomeDataDto>>,
+    home_epoch: AtomicU64,
+    tray: tray_lifecycle::Lifecycle,
+    selected_device: Mutex<Option<String>>,
     queue_rev: AtomicU64,
     wake: Wake,
 }
 
 impl AppState {
+    fn invalidate_home(&self) {
+        let mut home = self.home.lock();
+        self.home_epoch.fetch_add(1, Ordering::AcqRel);
+        *home = None;
+    }
+
+    /// Always save live state, not a clone taken before a different command finished.
+    fn persist_settings(&self) -> Result<(), String> {
+        save_settings(&self.paths, &self.settings.lock())
+    }
+
     /// Monotonic revision of the queue contents (not of the playhead). The queue drawer uses it
     /// to invalidate its paginated window when entries are added, removed or replaced.
     fn bump_queue(&self) -> u64 {
@@ -178,7 +192,7 @@ fn record_started(state: &AppState, index: usize) {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let snapshot = {
+    {
         let mut settings = state.settings.lock();
         let history = &mut settings.history;
         history.retain(|entry| entry.track.id != track.id);
@@ -191,9 +205,8 @@ fn record_started(state: &AppState, index: usize) {
             },
         );
         history.truncate(HISTORY_MAX);
-        settings.clone()
-    };
-    let _ = save_settings(&state.paths, &snapshot);
+    }
+    let _ = state.persist_settings();
 }
 
 fn capture_spectrum(audio: &SharedAudio, spectrum: &Mutex<SpectrumState>) -> Vec<f32> {
@@ -267,7 +280,7 @@ fn make_queue_source(state: &AppState, track: &Track) -> Arc<dyn StreamSource> {
 fn snapshot_inner(state: &AppState) -> SnapshotDto {
     let handle = state.player.lock().handle().clone();
     let snap = handle.snapshot();
-    let spectrum = capture_spectrum(&handle.audio(), &state.spectrum);
+    let spectrum = if state.settings.lock().show_visualizer { capture_spectrum(&handle.audio(), &state.spectrum) } else { Vec::new() };
     let queue_rev = state.queue_rev();
     let (current_track, next_track) = {
         let queue = state.queue_tracks.lock();
@@ -400,7 +413,7 @@ fn spawn_player_observer(app: tauri::AppHandle) {
             let mut started = Vec::new();
             while let Some(ev) = handle.try_recv() {
                 match ev {
-                    PlayerEventOut::Failed { message, .. } => pending_errors.push(message),
+                    PlayerEventOut::Failed { message, .. } if pending_errors.len() < 32 => pending_errors.push(message),
                     PlayerEventOut::TrackStarted { index } => started.push(index),
                     _ => {}
                 }
@@ -419,7 +432,8 @@ fn spawn_player_observer(app: tauri::AppHandle) {
             };
 
             // Best-effort play-history ping once ~30 s of actual playback have elapsed.
-            if let Some(tid) = current_track_id {
+            let sync_history = state.settings.lock().sync_play_history && state.client.has_token();
+            if let Some(tid) = current_track_id.filter(|_| sync_history) {
                 if snap.playing && snap.phase == "playing" {
                     match &mut play_target {
                         Some((id, since)) if *id == tid => {
@@ -454,8 +468,7 @@ fn spawn_player_observer(app: tauri::AppHandle) {
             // Hidden in the tray: keep draining events and history, but send no UI events.
             let visible = app
                 .get_webview_window("main")
-                .map(|w| w.is_visible().unwrap_or(true))
-                .unwrap_or(true);
+                .is_some_and(|w| w.is_visible().unwrap_or(false));
             if !visible {
                 was_visible = false;
                 continue;
@@ -486,106 +499,6 @@ fn spawn_player_observer(app: tauri::AppHandle) {
             }
         }
     });
-}
-
-/// Put WebView2 into its low-memory target level while hidden in the tray (and back to normal on
-/// show). Safe no-op on older WebView2 runtimes and on non-Windows targets.
-#[cfg(target_os = "windows")]
-fn set_webview_hidden(window: &tauri::WebviewWindow, hidden: bool) {
-    let _ = window.with_webview(move |webview| {
-        use webview2_com::Microsoft::Web::WebView2::Win32::{
-            ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-        };
-        use webview2_com::TrySuspendCompletedHandler;
-        use windows_core::Interface;
-        let controller = webview.controller();
-        unsafe {
-            let _ = controller.SetIsVisible(!hidden);
-            if let Ok(core) = controller.CoreWebView2() {
-                if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
-                    let level = if hidden {
-                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
-                    } else {
-                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
-                    };
-                    let _ = core19.SetMemoryUsageTargetLevel(level);
-                }
-                if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
-                    if hidden {
-                        // The controller is hidden above, so WebView2 may freeze its process tree.
-                        let handler =
-                            TrySuspendCompletedHandler::create(Box::new(|_hr, _ok| Ok(())));
-                        let _ = core3.TrySuspend(&handler);
-                    } else {
-                        // Resume is a no-op when the WebView was never suspended.
-                        let _ = core3.Resume();
-                    }
-                }
-            }
-        }
-    });
-}
-
-#[cfg(not(target_os = "windows"))]
-fn set_webview_hidden(_window: &tauri::WebviewWindow, _hidden: bool) {}
-
-fn toggle_main_window(app: &tauri::AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        if window.is_visible().unwrap_or(false) {
-            let _ = app.emit("window-visibility", false);
-            set_webview_hidden(&window, true);
-            let _ = window.hide();
-            app.state::<AppState>().wake.notify();
-        } else {
-            let _ = window.show();
-            set_webview_hidden(&window, false);
-            let _ = window.set_focus();
-            let _ = app.emit("window-visibility", true);
-            app.state::<AppState>().wake.notify();
-        }
-    }
-}
-
-fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
-    let show_hide = MenuItem::with_id(app, "show_hide", "Показать / Скрыть", true, None::<&str>)?;
-    let play_pause = MenuItem::with_id(app, "play_pause", "Play / Pause", true, None::<&str>)?;
-    let next_track = MenuItem::with_id(app, "next_track", "Следующий трек", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_hide, &play_pause, &next_track, &quit])?;
-
-    let mut builder = TrayIconBuilder::with_id("rustcloud-tray")
-        .menu(&menu)
-        .show_menu_on_left_click(false)
-        .tooltip("RustCloud")
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "show_hide" => toggle_main_window(app),
-            "play_pause" => {
-                let state = app.state::<AppState>();
-                state.player.lock().handle().toggle_pause();
-            }
-            "next_track" => {
-                let state = app.state::<AppState>();
-                state.player.lock().handle().next();
-            }
-            "quit" => app.exit(0),
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                toggle_main_window(tray.app_handle());
-            }
-        });
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
-    }
-    builder.build(app)?;
-    Ok(())
 }
 
 #[tauri::command]
@@ -869,6 +782,7 @@ fn get_snapshot(state: State<'_, AppState>) -> Result<SnapshotDto, String> {
 
 #[tauri::command]
 fn get_spectrum(state: State<'_, AppState>) -> Result<Vec<f32>, String> {
+    if !state.settings.lock().show_visualizer { return Ok(Vec::new()); }
     let audio = { state.player.lock().audio() };
     Ok(capture_spectrum(&audio, &state.spectrum))
 }
@@ -876,6 +790,7 @@ fn get_spectrum(state: State<'_, AppState>) -> Result<Vec<f32>, String> {
 /// Light FFT bar query for the visualiser loop (called ~24 FPS while playing and visible).
 #[tauri::command]
 fn get_fft_bars(state: State<'_, AppState>) -> Result<Vec<f32>, String> {
+    if !state.settings.lock().show_visualizer { return Ok(Vec::new()); }
     let audio = { state.player.lock().audio() };
     Ok(capture_spectrum(&audio, &state.spectrum))
 }
@@ -958,36 +873,32 @@ fn list_history(state: State<'_, AppState>) -> Result<Vec<rc_core::HistoryEntry>
 
 #[tauri::command]
 fn clear_history(state: State<'_, AppState>) -> Result<(), String> {
-    let snapshot = {
-        let mut settings = state.settings.lock();
-        settings.history.clear();
-        settings.clone()
-    };
-    save_settings(&state.paths, &snapshot)
+    state.settings.lock().history.clear();
+    state.persist_settings()
 }
 
 #[tauri::command]
 fn load_app_state(state: State<'_, AppState>) -> Result<AppStateDto, String> {
-    Ok(state.settings.lock().clone())
+    let mut view = state.settings.lock().clone();
+    // The native client owns OAuth; restoring a WebView must never expose its credential.
+    view.oauth_token = None;
+    Ok(view)
 }
 
 #[tauri::command]
 fn save_app_state(state: State<'_, AppState>, data: AppStateDto) -> Result<(), String> {
-    let mut incoming = data;
-    incoming.sanitize();
-    let snapshot = {
-        let mut settings = state.settings.lock();
-        // Theme, volume and EQ are owned by the UI; history and local likes are updated by
-        // backend commands between debounced saves, so we keep the live copies for those.
-        settings.theme = incoming.theme;
-        settings.volume = incoming.volume;
-        settings.eq = incoming.eq;
-        if incoming.profile.is_some() {
-            settings.profile = incoming.profile;
-        }
-        settings.clone()
-    };
-    save_settings(&state.paths, &snapshot)
+    state::save_ui_checkpoint(&state.paths, &state.settings.lock(), data)
+}
+
+#[tauri::command]
+fn set_theme_settings(state: State<'_, AppState>, mut theme: state::ThemeSettings) -> Result<state::ThemeSettings, String> {
+    theme.sanitize();
+    let mut live = state.settings.lock();
+    let mut next = live.clone();
+    next.theme = theme.clone();
+    save_settings(&state.paths, &next)?;
+    *live = next;
+    Ok(theme)
 }
 
 #[tauri::command]
@@ -995,9 +906,9 @@ fn toggle_local_like(state: State<'_, AppState>, track: Track) -> Result<bool, S
     if track.id.0 == 0 {
         return Err("Некорректный трек".into());
     }
-    let (liked, snapshot) = {
+    let liked = {
         let mut settings = state.settings.lock();
-        let liked = if let Some(pos) = settings.local_likes.iter().position(|t| t.id == track.id) {
+        if let Some(pos) = settings.local_likes.iter().position(|t| t.id == track.id) {
             settings.local_likes.remove(pos);
             false
         } else {
@@ -1008,10 +919,10 @@ fn toggle_local_like(state: State<'_, AppState>, track: Track) -> Result<bool, S
             settings.local_likes.insert(0, saved);
             settings.local_likes.truncate(LOCAL_LIKES_MAX);
             true
-        };
-        (liked, settings.clone())
+        }
     };
-    save_settings(&state.paths, &snapshot)?;
+    state.invalidate_home();
+    state.persist_settings()?;
     Ok(liked)
 }
 
@@ -1022,6 +933,10 @@ fn main() {
     ensure_example_theme(&themes_dir);
 
     let settings = load_settings(&paths);
+    // Set engine flags once at startup; rebuilt windows read the very same config.
+    let mut context = tauri::generate_context!();
+    context.config_mut().app.windows[0].additional_browser_args =
+        Some(tray_lifecycle::browser_args(settings.hardware_acceleration));
     let client = Arc::new(SoundCloudClient::new(Some(&paths.cache_dir)));
     if let Some(token) = settings.oauth_token.clone() {
         client.set_token(Some(token));
@@ -1049,6 +964,7 @@ fn main() {
         let handle = player.handle();
         handle.set_eq_enabled(settings.eq.enabled);
         handle.send(Command::SetEqGains(settings.eq.gains));
+        handle.send(Command::SetAutoSkipUnavailable(settings.auto_skip_unavailable));
     }
     let rate = player.audio().sample_rate();
     let spectrum = SpectrumState {
@@ -1067,6 +983,9 @@ fn main() {
         color_cache: Mutex::new(library::ColorCache::default()),
         discover: Mutex::new(None),
         home: Mutex::new(None),
+        home_epoch: AtomicU64::new(0),
+        tray: tray_lifecycle::Lifecycle::default(),
+        selected_device: Mutex::new(None),
         queue_rev: AtomicU64::new(0),
         wake: Wake::new(),
     };
@@ -1074,24 +993,11 @@ fn main() {
     tauri::Builder::default()
         .manage(state)
         .setup(|app| {
-            build_tray(app)?;
+            tray_lifecycle::build_tray(app)?;
             spawn_player_observer(app.handle().clone());
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let state = window.state::<AppState>();
-                if state.settings.lock().minimize_to_tray {
-                    api.prevent_close();
-                    let _ = window.app_handle().emit("window-visibility", false);
-                    if let Some(main) = window.app_handle().get_webview_window("main") {
-                        set_webview_hidden(&main, true);
-                    }
-                    let _ = window.hide();
-                    state.wake.notify();
-                }
-            }
-        })
+        .on_window_event(tray_lifecycle::on_window_event)
         .invoke_handler(tauri::generate_handler![
             search_tracks,
             play_track,
@@ -1140,12 +1046,24 @@ fn main() {
             library::open_soundcloud_url,
             library::open_sc_settings,
             library::get_home_data,
+            library::get_home_mix_tracks,
+            library::get_artist_tracks,
+            cache_admin::get_cache_stats,
+            cache_admin::clear_audio_cache,
+            cache_admin::clear_library_cache,
+            cache_admin::open_data_folder,
+            cache_admin::set_playback_preferences,
+            cache_admin::list_audio_devices,
+            cache_admin::set_audio_device,
+            cache_admin::reconnect_audio_output,
             library::get_discover_tracks,
             library::extract_artwork_color,
             load_app_state,
             save_app_state,
+            set_theme_settings,
             toggle_local_like
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running RustCloud");
+        .build(context)
+        .expect("error while building RustCloud")
+        .run(tray_lifecycle::run_event);
 }

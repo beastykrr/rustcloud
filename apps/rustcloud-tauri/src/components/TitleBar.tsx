@@ -18,10 +18,10 @@ interface TitleBarProps {
   onBack: () => void;
   onForward: () => void;
   onRefresh: () => void;
-  onThemes: () => void;
+  onSettings: () => void;
 }
 
-export function TitleBar({ canBack, canForward, onBack, onForward, onRefresh, onThemes }: TitleBarProps) {
+export function TitleBar({ canBack, canForward, onBack, onForward, onRefresh, onSettings }: TitleBarProps) {
   const [maximized, setMaximized] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
 
@@ -125,7 +125,7 @@ export function TitleBar({ canBack, canForward, onBack, onForward, onRefresh, on
         >
           <FullscreenIcon size={14} />
         </button>
-        <button type="button" className="title-btn" title="Темы и настройки" aria-label="Темы и настройки" onClick={onThemes}>
+        <button type="button" className="title-btn" title="Настройки" aria-label="Настройки" onClick={onSettings}>
           <GearIcon size={15} />
         </button>
         <span className="title-sep" aria-hidden />

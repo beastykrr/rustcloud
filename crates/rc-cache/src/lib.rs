@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -66,6 +66,10 @@ fn hex16(bytes: &[u8]) -> String {
     s
 }
 
+fn is_content_hash(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub fn encode_blob(payload: &[u8]) -> Vec<u8> {
     let len = payload.len() as u64;
     let crc = crc32fast::hash(payload);
@@ -101,6 +105,8 @@ struct Inner {
     root: PathBuf,
     blobs_dir: PathBuf,
     db: Mutex<Connection>,
+    /// Prevent a targeted clear from racing a prepared but not yet indexed file.
+    admin_gate: RwLock<()>,
     budget: AtomicU64,
 }
 
@@ -141,6 +147,7 @@ impl Cache {
                 root: root.to_path_buf(),
                 blobs_dir,
                 db: Mutex::new(conn),
+                admin_gate: RwLock::new(()),
                 budget: AtomicU64::new(budget_bytes),
             }),
         })
@@ -235,6 +242,7 @@ impl Cache {
 
     /// Store a blob under `(kind, key)`. Returns the content hash.
     pub fn put_blob(&self, kind: &str, key: &str, payload: &[u8]) -> Result<String, CacheError> {
+        let _gate = self.inner.admin_gate.read();
         let budget = self.inner.budget.load(Ordering::Relaxed);
         if budget > 0 && payload.len() as u64 > budget {
             return Err(CacheError::TooLarge(payload.len() as u64));
@@ -292,6 +300,7 @@ impl Cache {
 
     /// Fetch a blob, verifying length and CRC. Corrupt entries are removed and treated as a miss.
     pub fn get_blob(&self, kind: &str, key: &str) -> Option<Vec<u8>> {
+        let _gate = self.inner.admin_gate.read();
         let hash: String = {
             let db = self.inner.db.lock();
             db.query_row(
@@ -464,6 +473,75 @@ impl Cache {
     pub fn kv_delete(&self, key: &str) -> Result<(), CacheError> {
         let db = self.inner.db.lock();
         db.execute("DELETE FROM kv WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    /// Length of encoded files (headers included). SQLite is shared: report its physical
+    /// size separately rather than attributing free pages, WAL or indexes to the library.
+    pub fn category_bytes(&self) -> Result<(u64, u64, u64), CacheError> {
+        let db = self.inner.db.lock();
+        let mut stmt = db.prepare("SELECT hash, MAX(kind='audio') FROM blobs
+                                   WHERE kind IN ('audio','cover','waveform') GROUP BY hash")?;
+        let mut audio = 0;
+        let mut library = 0;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))? {
+            let (hash, is_audio) = row?;
+            if !is_content_hash(&hash) { continue; }
+            let size = match fs::symlink_metadata(self.blob_path(&hash)) {
+                Ok(m) if m.is_file() => m.len(),
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if is_audio { audio += size; } else { library += size; }
+        }
+        let plans: i64 = db.query_row("SELECT COALESCE(SUM(length(CAST(value AS BLOB))),0) FROM kv WHERE key GLOB 'sc:plan:*'", [], |r| r.get(0))?;
+        let kv: i64 = db.query_row("SELECT COALESCE(SUM(length(CAST(value AS BLOB))),0) FROM kv
+                                     WHERE key GLOB 'library:*' OR key GLOB 'playlist:*'", [], |r| r.get(0))?;
+        let mut database = 0;
+        for name in ["metadata.sqlite", "metadata.sqlite-wal", "metadata.sqlite-shm"] {
+            match fs::symlink_metadata(self.inner.root.join(name)) {
+                Ok(m) if m.is_file() => database += m.len(),
+                Ok(_) => {},
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {},
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok((audio + plans as u64, library + kv as u64, database))
+    }
+
+    /// Clear only the requested cache class. The DB, settings, client ID, and any blob
+    /// still referenced by a different class are retained. Readers hold owned byte buffers.
+    pub fn clear_category(&self, audio: bool) -> Result<(), CacheError> {
+        let _gate = self.inner.admin_gate.write();
+        let mut db = self.inner.db.lock();
+        let tx = db.transaction()?;
+        let predicate = if audio { "kind='audio'" } else { "kind IN ('cover','waveform')" };
+        let hashes: Vec<String> = {
+            let mut stmt = tx.prepare(&format!("SELECT DISTINCT hash FROM blobs WHERE {predicate}"))?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        tx.execute(&format!("DELETE FROM blobs WHERE {predicate}"), [])?;
+        if audio {
+            tx.execute("DELETE FROM kv WHERE key GLOB 'sc:plan:*'", [])?;
+        } else {
+            tx.execute("DELETE FROM kv WHERE key GLOB 'library:*' OR key GLOB 'playlist:*'", [])?;
+        }
+        let mut unused = Vec::new();
+        for h in hashes {
+            if is_content_hash(&h) && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM blobs WHERE hash=?1)", [&h], |r| r.get::<_, bool>(0)
+            )? { unused.push(h); }
+        }
+        tx.commit()?;
+        for h in unused {
+            match fs::remove_file(self.blob_path(&h)) {
+                Ok(()) => {},
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {},
+                Err(e) => return Err(e.into()),
+            }
+        }
         Ok(())
     }
 
@@ -647,6 +725,34 @@ mod tests {
         assert_eq!(cache.kv_get_json::<V>("k", 1000).unwrap(), Some(V { x: 7 }));
         cache.clear().unwrap();
         assert_eq!(cache.stats().unwrap().keys, 0);
+    }
+
+    #[test]
+    fn scoped_clears_preserve_accounts_other_classes_and_shared_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache_with_budget(dir.path(), 1024);
+        cache.put_audio_chunk("a", b"same").unwrap();
+        cache.put_cover("c", b"same").unwrap();
+        cache.put_blob("waveform", "w", b"wave").unwrap();
+        cache.kv_put_raw("library:1", "hello").unwrap();
+        cache.kv_put_raw("playlist:2", "world").unwrap();
+        cache.kv_put_raw("other", "keep").unwrap();
+        cache.kv_put_raw("sc:plan:1", "plan").unwrap();
+        let (a, l, db) = cache.category_bytes().unwrap();
+        assert_eq!((a,l), (24, 30));
+        assert!(db > 0);
+        cache.clear_category(true).unwrap();
+        assert_eq!(cache.get_cover("c").unwrap(), b"same");
+        assert!(cache.get_audio_chunk("a").is_none());
+        assert!(cache.kv_get_raw("sc:plan:1").unwrap().is_none());
+        assert_eq!(cache.category_bytes().unwrap().1, 50);
+        cache.put_audio_chunk("a", b"same").unwrap();
+        cache.clear_category(false).unwrap();
+        assert_eq!(cache.get_audio_chunk("a").unwrap(), b"same");
+        assert_eq!(cache.category_bytes().unwrap().1, 0);
+        assert!(cache.kv_get_raw("library:1").unwrap().is_none());
+        assert!(cache.kv_get_raw("playlist:2").unwrap().is_none());
+        assert!(cache.kv_get_raw("other").unwrap().is_some());
     }
 
     #[test]

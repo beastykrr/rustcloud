@@ -1,6 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
   AccountStatus,
+  AudioDeviceInfo,
+  CacheStats,
+  PlaybackPreferences,
   AppState,
   Comment,
   CommentsPage,
@@ -13,6 +16,7 @@ import type {
   RepeatMode,
   Snapshot,
   Track,
+  ThemeSettings,
 } from './types';
 
 export const api = {
@@ -20,9 +24,9 @@ export const api = {
 
   playTrack: (track: Track) => invoke<void>('play_track', { track }),
   playTrackAt: (track: Track, startMs: number) =>
-    invoke<void>('play_track_at', { track, start_ms: Math.max(0, Math.round(startMs)) }),
+    invoke<void>('play_track_at', { track, startMs: Math.max(0, Math.round(startMs)) }),
   playContext: (tracks: Track[], startIndex: number) =>
-    invoke<void>('play_context', { tracks, start_index: Math.max(0, Math.round(startIndex)) }),
+    invoke<void>('play_context', { tracks, startIndex: Math.max(0, Math.round(startIndex)) }),
   enqueueTrack: (track: Track) => invoke<void>('enqueue_track', { track }),
   playNext: (track: Track) => invoke<void>('play_next', { track }),
   getQueue: (offset: number, limit: number) => invoke<QueuePage>('get_queue', { offset, limit }),
@@ -90,9 +94,21 @@ export const api = {
   setMinimizeToTray: (enabled: boolean) => invoke<void>('set_minimize_to_tray', { enabled }),
   openSoundcloudUrl: (url: string) => invoke<void>('open_soundcloud_url', { url }),
   openScSettings: () => invoke<void>('open_sc_settings'),
+  setThemeSettings: (theme: ThemeSettings) => invoke<ThemeSettings>('set_theme_settings', { theme }),
+  setPlaybackPreferences: (preferences: PlaybackPreferences) =>
+    invoke<PlaybackPreferences>('set_playback_preferences', { preferences }),
+  getCacheStats: () => invoke<CacheStats>('get_cache_stats'),
+  clearAudioCache: () => invoke<void>('clear_audio_cache'),
+  clearLibraryCache: () => invoke<void>('clear_library_cache'),
+  openDataFolder: () => invoke<void>('open_data_folder'),
+  reconnectAudioOutput: () => invoke<void>('reconnect_audio_output'),
+  listAudioDevices: () => invoke<AudioDeviceInfo[]>('list_audio_devices'),
+  setAudioDevice: (deviceId: string | null) => invoke<void>('set_audio_device', { deviceId }),
 
   getDiscoverTracks: () => invoke<Track[]>('get_discover_tracks'),
   getHomeData: (force = false) => invoke<HomeData>('get_home_data', { force }),
+  getHomeMixTracks: (ids: number[]) => invoke<Track[]>('get_home_mix_tracks', { ids }),
+  getArtistTracks: (artistId: number) => invoke<Track[]>('get_artist_tracks', { artistId }),
   extractArtworkColor: (url: string) =>
     invoke<[number, number, number]>('extract_artwork_color', { url }),
 

@@ -101,7 +101,29 @@ export interface EqState {
   gains: number[];
 }
 
-export interface AppState {
+export interface PlaybackPreferences {
+  minimize_to_tray: boolean;
+  unload_webview_in_tray: boolean;
+  hardware_acceleration: boolean;
+  auto_skip_unavailable: boolean;
+  sync_play_history: boolean;
+  show_visualizer: boolean;
+}
+
+export interface CacheStats {
+  audio_bytes: number;
+  library_bytes: number;
+  database_bytes: number;
+  data_path: string;
+}
+
+export interface AudioDeviceInfo {
+  id: string;
+  name: string;
+  is_default: boolean;
+}
+
+export interface AppState extends Partial<PlaybackPreferences> {
   profile: PersistedProfile | null;
   history: HistoryEntry[];
   local_likes: Track[];
@@ -109,7 +131,6 @@ export interface AppState {
   volume: number;
   eq: EqState;
   oauth_token?: string | null;
-  minimize_to_tray?: boolean;
 }
 
 export interface HistoryEntry {
@@ -178,11 +199,28 @@ export interface Station {
   query: string;
 }
 
+export interface HomeMix {
+  id: string;
+  title: string;
+  artwork_url: string | null;
+  track_ids: number[];
+}
+
+export interface HomeShelf {
+  title: string;
+  tracks: Track[];
+  playlists: Playlist[];
+  mixes: HomeMix[];
+}
 export interface HomeData {
   trending: Track[];
   recommendations: Track[];
   mixes: Playlist[];
   playlists: Playlist[];
+  shelves: HomeShelf[];
+  new_tracks_artists: ProfileInfo[];
+  suggested_artists: ProfileInfo[];
+  warnings: string[];
 }
 
 /** Play a list of tracks starting at `index` via backend `play_context`. */
@@ -197,6 +235,7 @@ export type AppView =
   | { name: 'feed' }
   | { name: 'library' }
   | { name: 'themes' }
+  | { name: 'settings' }
   | { name: 'search'; query: string }
   | { name: 'playlist'; id: number };
 

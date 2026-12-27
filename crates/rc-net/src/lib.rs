@@ -16,6 +16,9 @@
 //! - HLS media playlists carry `EXT-X-MAP` (init.mp4) followed by `dataNNN.m4s` segments;
 //! - `snipped: true` marks a 30-second preview; `format.protocol == "*-encrypted-hls"` marks DRM.
 
+mod home;
+pub use home::{HomeFeed, HomeMix, HomeShelf};
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;

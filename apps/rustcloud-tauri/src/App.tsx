@@ -8,6 +8,9 @@ import type {
   AppView,
   HistoryEntry,
   HomeData,
+  HomeMix,
+  PlaybackPreferences,
+  ProfileInfo,
   LibrarySub,
   NavTab,
   PersistedProfile,
@@ -26,6 +29,8 @@ import { TitleBar } from './components/TitleBar';
 import { NavBar, ProfileModal } from './components/NavBar';
 import { LibraryView } from './components/LibraryView';
 import { HomeView } from './components/HomeView';
+import { SettingsView } from './components/SettingsView';
+import { usePlayerHotkeys } from './usePlayerHotkeys';
 import { FeedView } from './components/FeedView';
 import { PlaylistView } from './components/PlaylistView';
 import { SearchView } from './components/SearchView';
@@ -43,6 +48,26 @@ const DEFAULT_THEME: ThemeSettings = {
   tintStrength: 45,
   customCssName: '',
 };
+
+const DEFAULT_PREFERENCES: PlaybackPreferences = {
+  minimize_to_tray: true,
+  unload_webview_in_tray: true,
+  hardware_acceleration: false,
+  auto_skip_unavailable: true,
+  sync_play_history: false,
+  show_visualizer: true,
+};
+
+function preferencesFromState(loaded: AppState): PlaybackPreferences {
+  return {
+    minimize_to_tray: loaded.minimize_to_tray ?? DEFAULT_PREFERENCES.minimize_to_tray,
+    unload_webview_in_tray: loaded.unload_webview_in_tray ?? DEFAULT_PREFERENCES.unload_webview_in_tray,
+    hardware_acceleration: loaded.hardware_acceleration ?? DEFAULT_PREFERENCES.hardware_acceleration,
+    auto_skip_unavailable: loaded.auto_skip_unavailable ?? DEFAULT_PREFERENCES.auto_skip_unavailable,
+    sync_play_history: loaded.sync_play_history ?? DEFAULT_PREFERENCES.sync_play_history,
+    show_visualizer: loaded.show_visualizer ?? DEFAULT_PREFERENCES.show_visualizer,
+  };
+}
 
 interface NavState {
   view: AppView;
@@ -90,6 +115,11 @@ export default function App() {
   // ---- core state -----------------------------------------------------------------------
   const [booted, setBooted] = useState(false);
   const [theme, setTheme] = useState<ThemeSettings>(DEFAULT_THEME);
+  const themeRef = useRef(DEFAULT_THEME);
+  const themeWriteSeq = useRef(0);
+  const [preferences, setPreferences] = useState<PlaybackPreferences>(DEFAULT_PREFERENCES);
+  const preferencesRef = useRef(preferences);
+  const prefSave = useRef(Promise.resolve());
   const [profile, setProfile] = useState<PersistedProfile | null>(null);
   const [localLikes, setLocalLikes] = useState<Track[]>([]);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
@@ -157,6 +187,9 @@ export default function App() {
   const [homeResults, setHomeResults] = useState<Track[] | null>(null);
   const [homeLabel, setHomeLabel] = useState<string | null>(null);
   const [homeQuery, setHomeQuery] = useState<string | null>(null);
+  const [homeArtist, setHomeArtist] = useState<ProfileInfo | null>(null);
+  const homeSeq = useRef(0);
+  const playIntent = useRef(0);
   const [homeLoading, setHomeLoading] = useState(false);
   const [homeError, setHomeError] = useState<string | null>(null);
 
@@ -365,6 +398,9 @@ export default function App() {
   const homeActive = homeTab && windowVisible;
   useEffect(() => {
     if (!homeTab) {
+      homeDataSeq.current += 1;
+      homeSeq.current += 1;
+      playIntent.current += 1;
       setHomeData(null);
       setHomeDataError(null);
       setHomeDataLoading(false);
@@ -373,12 +409,22 @@ export default function App() {
       setHomeLoading(false);
       setHomeLabel(null);
       setHomeQuery(null);
+      setHomeArtist(null);
     }
   }, [homeTab]);
   useEffect(() => {
-    if (!homeActive) return;
-    if (!homeData) void loadHomeData();
-  }, [homeActive, homeData, loadHomeData]);
+    homeDataSeq.current += 1;
+    homeSeq.current += 1;
+    playIntent.current += 1;
+    setHomeData(null);
+    setHomeDataLoading(false);
+    setHomeResults(null);
+    setHomeArtist(null);
+    setHomeQuery(null);
+    setHomeLabel(null);
+    if (homeActive && booted) void loadHomeData();
+    return () => { homeDataSeq.current += 1; homeSeq.current += 1; playIntent.current += 1; };
+  }, [homeActive, booted, profile?.user_id, accountStatus?.connected, loadHomeData]);
 
   // Discover tracks back the Library cover grid; drop them when the tab is left or hidden.
   const libraryTab = nav.view.name === 'library';
@@ -402,7 +448,11 @@ export default function App() {
       try {
         const loaded = await api.loadAppState();
         if (cancelled) return;
-        setTheme({ ...DEFAULT_THEME, ...loaded.theme });
+        themeRef.current = { ...DEFAULT_THEME, ...loaded.theme };
+        setTheme(themeRef.current);
+        const initialPreferences = preferencesFromState(loaded);
+        preferencesRef.current = initialPreferences;
+        setPreferences(initialPreferences);
         setProfile(loaded.profile);
         setLocalLikes(loaded.local_likes ?? []);
         setHistory(loaded.history ?? []);
@@ -615,8 +665,19 @@ export default function App() {
   }, [booted]);
 
   const updateTheme = useCallback((patch: Partial<ThemeSettings>) => {
-    setTheme((prev) => ({ ...prev, ...patch }));
-  }, []);
+    const next = { ...themeRef.current, ...patch };
+    themeRef.current = next;
+    setTheme(next);
+    const seq = ++themeWriteSeq.current;
+    // Dispatch immediately, before a close can destroy the renderer and its timers.
+    api.setThemeSettings(next).then((stored) => {
+      if (seq !== themeWriteSeq.current) return;
+      themeRef.current = stored;
+      setTheme(stored);
+    }).catch((err) => {
+      if (seq === themeWriteSeq.current) pushToast('error', errText(err));
+    });
+  }, [pushToast]);
 
   const selectCustomCss = useCallback(
     (name: string) => {
@@ -683,11 +744,11 @@ export default function App() {
   );
 
   // ---- home -----------------------------------------------------------------------------
-  const homeSeq = useRef(0);
   const selectHome = useCallback(
-    async (query: string | null, label: string | null) => {
+    async (query: string | null, label: string | null, artist?: ProfileInfo) => {
       const seq = ++homeSeq.current;
-      if (!query) {
+      setHomeArtist(artist ?? null);
+      if (!query && !artist) {
         setHomeResults(null);
         setHomeLabel(null);
         setHomeQuery(null);
@@ -702,7 +763,7 @@ export default function App() {
       setHomeError(null);
       setHomeResults(null);
       try {
-        const tracks = await api.searchTracks(query);
+        const tracks = artist ? await api.getArtistTracks(artist.id) : await api.searchTracks(query ?? '');
         if (homeSeq.current !== seq) return;
         setHomeResults(tracks);
       } catch (err) {
@@ -730,6 +791,8 @@ export default function App() {
         setSearchError(null);
         setSearching(false);
         setPanelTrack(null);
+        homeSeq.current += 1;
+        homeDataSeq.current += 1;
         setHomeResults(null);
         setHomeLoading(false);
         setHomeError(null);
@@ -742,7 +805,7 @@ export default function App() {
         return;
       }
       if (nav.view.name === 'search' && searchedQuery) void runSearch(searchedQuery);
-      if (nav.view.name === 'home' && homeQuery) void selectHome(homeQuery, homeLabel);
+      if (nav.view.name === 'home' && (homeQuery || homeArtist)) void selectHome(homeQuery, homeLabel, homeArtist ?? undefined);
     })
       .then((fn) => {
         if (disposed) fn();
@@ -753,7 +816,7 @@ export default function App() {
       disposed = true;
       if (unlisten) unlisten();
     };
-  }, [nav.view, searchedQuery, homeQuery, homeLabel, runSearch, selectHome]);
+  }, [nav.view, searchedQuery, homeQuery, homeLabel, homeArtist, runSearch, selectHome]);
 
   // ---- playlist -------------------------------------------------------------------------
   const playlistViewId = nav.view.name === 'playlist' ? nav.view.id : null;
@@ -841,18 +904,42 @@ export default function App() {
     }
   }, [pushToast]);
 
-  const setMinimizeToTray = useCallback(
-    async (enabled: boolean) => {
-      setAccountStatus((prev) => (prev ? { ...prev, minimize_to_tray: enabled } : prev));
-      try {
-        await api.setMinimizeToTray(enabled);
-      } catch (err) {
-        setAccountStatus((prev) => (prev ? { ...prev, minimize_to_tray: !enabled } : prev));
-        pushToast('error', errText(err));
-      }
-    },
-    [pushToast],
-  );
+  // A single serialized writer prevents rapid toggles from racing with each other.
+  const patchPreferences = useCallback((patch: (current: PlaybackPreferences) => Partial<PlaybackPreferences>) => {
+    const write = prefSave.current.catch(() => {}).then(async () => {
+      const current = preferencesRef.current;
+      const stored = await api.setPlaybackPreferences({ ...current, ...patch(current) });
+      preferencesRef.current = stored;
+      setPreferences(stored);
+      setAccountStatus((prev) => prev ? { ...prev, minimize_to_tray: stored.minimize_to_tray } : prev);
+    });
+    prefSave.current = write;
+    return write;
+  }, []);
+  const savePreferences = useCallback((next: PlaybackPreferences) => {
+    const changed = Object.fromEntries(
+      (Object.keys(next) as (keyof PlaybackPreferences)[])
+        .filter((key) => next[key] !== preferencesRef.current[key])
+        .map((key) => [key, next[key]]),
+    ) as Partial<PlaybackPreferences>;
+    return patchPreferences(() => changed);
+  }, [patchPreferences]);
+
+  const setMinimizeToTray = useCallback(async (enabled: boolean) => {
+    try {
+      await patchPreferences(() => ({ minimize_to_tray: enabled }));
+    } catch (err) {
+      pushToast('error', errText(err));
+    }
+  }, [patchPreferences, pushToast]);
+
+  const toggleVisualizer = useCallback(async () => {
+    try {
+      await patchPreferences((current) => ({ show_visualizer: !current.show_visualizer }));
+    } catch (err) {
+      pushToast('error', errText(err));
+    }
+  }, [patchPreferences, pushToast]);
 
   const openScSettings = useCallback(async () => {
     try {
@@ -877,6 +964,7 @@ export default function App() {
   // All state changes come back through the backend `player-state` event; no polling here.
   const playTrack = useCallback(
     async (track: Track) => {
+      playIntent.current += 1;
       try {
         await api.playTrack(track);
         window.setTimeout(() => void refreshHistory(), 700);
@@ -891,6 +979,7 @@ export default function App() {
   // (with shuffle on, the selected track stays first and the rest is shuffled server-side).
   const playContextAt = useCallback(
     async (tracks: Track[], startIndex: number, options?: { shuffled?: boolean; notify?: boolean }) => {
+      const request = ++playIntent.current;
       if (tracks.length === 0) {
         pushToast('error', 'Нет треков для воспроизведения');
         return;
@@ -898,6 +987,7 @@ export default function App() {
       const index = Math.max(0, Math.min(tracks.length - 1, Math.floor(startIndex)));
       try {
         if (options?.shuffled) await api.setShuffle(true);
+        if (request !== playIntent.current) return;
         await api.playContext(tracks, index);
         window.setTimeout(() => void refreshHistory(), 700);
         if (options?.notify) {
@@ -910,6 +1000,19 @@ export default function App() {
     },
     [pushToast, refreshHistory],
   );
+
+  const openHomeMix = useCallback(async (mix: HomeMix) => {
+    const request = ++playIntent.current;
+    try {
+      if (!mix.track_ids.length) throw new Error('Подборка не содержит треков.');
+      const tracks = await api.getHomeMixTracks(mix.track_ids.slice(0, 50));
+      if (request !== playIntent.current) return;
+      if (!tracks.length) throw new Error('В подборке нет доступных треков.');
+      await playContextAt(tracks, 0);
+    } catch (err) {
+      if (request === playIntent.current) pushToast('error', errText(err));
+    }
+  }, [playContextAt, pushToast]);
 
   const playAll = useCallback(
     (tracks: Track[]) => {
@@ -927,6 +1030,7 @@ export default function App() {
   );
 
   const togglePause = useCallback(async () => {
+    playIntent.current += 1;
     try {
       await api.togglePause();
     } catch (err) {
@@ -959,6 +1063,7 @@ export default function App() {
   );
 
   const playerNext = useCallback(async () => {
+    playIntent.current += 1;
     try {
       await api.next();
     } catch (err) {
@@ -967,6 +1072,7 @@ export default function App() {
   }, [pushToast]);
 
   const playerPrev = useCallback(async () => {
+    playIntent.current += 1;
     try {
       await api.prev();
     } catch (err) {
@@ -991,6 +1097,33 @@ export default function App() {
     },
     [pushToast],
   );
+
+  const previousVolume = useRef(0.8);
+  const toggleMute = useCallback(() => {
+    const volume = snapshot?.volume ?? 0.8;
+    if (volume > 0.001) {
+      previousVolume.current = volume;
+      setVolume(0);
+    } else {
+      setVolume(previousVolume.current || 0.8);
+    }
+  }, [snapshot?.volume, setVolume]);
+  usePlayerHotkeys({
+    enabled: booted && windowVisible && !profileModalOpen && !eqOpen && !panelTrack,
+    onSearch: () => {
+      const input = document.querySelector<HTMLInputElement>('.nav-search input');
+      input?.focus();
+      input?.select();
+    },
+    onTogglePause: () => void togglePause(),
+    onSeekBy: (deltaMs) => {
+      if (!snapshot?.duration_ms) return;
+      void seek(Math.max(0, Math.min(snapshot.duration_ms, snapshot.position_ms + deltaMs)));
+    },
+    onPrevious: () => void playerPrev(),
+    onNext: () => void playerNext(),
+    onMute: toggleMute,
+  });
 
   const toggleShuffle = useCallback(async () => {
     const next = !(snapshot?.shuffle ?? false);
@@ -1025,6 +1158,7 @@ export default function App() {
 
   const queueJump = useCallback(
     async (index: number) => {
+      playIntent.current += 1;
       try {
         await api.queueJump(index);
         window.setTimeout(() => void refreshHistory(), 700);
@@ -1036,6 +1170,7 @@ export default function App() {
   );
 
   const queueClear = useCallback(async () => {
+    playIntent.current += 1;
     try {
       await api.queueClear();
     } catch (err) {
@@ -1127,7 +1262,7 @@ export default function App() {
       return;
     }
     if (view.name === 'home') {
-      if (homeQuery) void selectHome(homeQuery, homeLabel);
+      if (homeQuery || homeArtist) void selectHome(homeQuery, homeLabel, homeArtist ?? undefined);
       else void loadHomeData(true);
       return;
     }
@@ -1152,11 +1287,21 @@ export default function App() {
     loadHomeData,
     homeQuery,
     homeLabel,
+    homeArtist,
     selectHome,
     reloadCss,
     runSearch,
     searchedQuery,
   ]);
+
+  const homeLikes = useMemo(() => {
+    const seen = new Set<number>();
+    return [...localLikes, ...(library?.likes ?? [])].filter((track) => {
+      if (seen.has(track.id)) return false;
+      seen.add(track.id);
+      return true;
+    });
+  }, [localLikes, library?.likes]);
 
   // ---- derived --------------------------------------------------------------------------
   const isLiked = useMemo(
@@ -1183,6 +1328,7 @@ export default function App() {
 
   const seekToTrack = useCallback(
     async (track: Track, ms: number) => {
+      playIntent.current += 1;
       const target = Math.max(0, Math.round(ms));
       if (currentTrack?.id === track.id) {
         await seek(target);
@@ -1206,7 +1352,7 @@ export default function App() {
         onBack={goBack}
         onForward={goForward}
         onRefresh={refreshCurrent}
-        onThemes={() => navigate({ name: 'themes' })}
+        onSettings={() => navigate({ name: 'settings' })}
       />
 
       <NavBar
@@ -1296,6 +1442,13 @@ export default function App() {
           {nav.view.name === 'home' && (
             <HomeView
               home={homeData}
+              likes={homeLikes}
+              history={history}
+              username={profile?.username ?? null}
+              onOpenLikes={() => { setLibSub('likes'); navigate({ name: 'library' }); }}
+              onOpenArtist={(artist) => void selectHome(null, artist.username, artist)}
+              onOpenMix={(mix) => void openHomeMix(mix)}
+              onRefresh={() => void loadHomeData(true)}
               homeLoading={homeDataLoading}
               homeError={homeDataError}
               results={homeResults}
@@ -1311,6 +1464,19 @@ export default function App() {
               onPlayNext={(track) => void playNext(track)}
               onOpenTrack={openTrack}
               onOpenPlaylist={(id) => navigate({ name: 'playlist', id })}
+            />
+          )}
+
+          {nav.view.name === 'settings' && (
+            <SettingsView
+              preferences={preferences}
+              account={accountStatus}
+              username={profile?.username ?? null}
+              device={snapshot?.device ?? null}
+              onSavePreferences={savePreferences}
+              onOpenEq={() => setEqOpen(true)}
+              onLogin={() => setProfileModalOpen(true)}
+              onLogout={logoutOauth}
             />
           )}
 
@@ -1381,6 +1547,8 @@ export default function App() {
         eqOpen={eqOpen}
         queueOpen={queueOpen}
         liked={isLiked}
+        showVisualizer={preferences.show_visualizer}
+        onToggleVisualizer={() => void toggleVisualizer()}
         onTogglePause={() => void togglePause()}
         onNext={() => void playerNext()}
         onPrev={() => void playerPrev()}
