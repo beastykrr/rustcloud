@@ -15,6 +15,7 @@ interface HomeViewProps {
   onPlay: (track: Track) => void;
   onTogglePause: () => void;
   onEnqueue: (track: Track) => void;
+  onOpenTrack?: (track: Track) => void;
 }
 
 const GENRES = ['Electronic', 'Lo-Fi', 'Hip-Hop', 'Synthwave', 'Ambient', 'Rock', 'Phonk', 'Jazz'];
@@ -40,6 +41,7 @@ export function HomeView({
   onPlay,
   onTogglePause,
   onEnqueue,
+  onOpenTrack,
 }: HomeViewProps) {
   const tracks = results ?? discover;
   const busy = loading || (results === null && discoverLoading);
@@ -120,6 +122,7 @@ export function HomeView({
               onPlay={onPlay}
               onTogglePause={onTogglePause}
               onEnqueue={onEnqueue}
+              onOpenTrack={onOpenTrack}
             />
           ))}
         </div>

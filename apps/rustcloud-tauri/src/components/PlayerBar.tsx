@@ -37,6 +37,7 @@ interface PlayerBarProps {
   onToggleEq: () => void;
   onToggleQueue: () => void;
   onToggleLike: () => void;
+  onOpenTrack: () => void;
 }
 
 const ZERO_LEVELS: number[] = new Array(32).fill(0);
@@ -60,6 +61,7 @@ export function PlayerBar({
   onToggleEq,
   onToggleQueue,
   onToggleLike,
+  onOpenTrack,
 }: PlayerBarProps) {
   const shuffle = snapshot?.shuffle ?? false;
   const repeat = snapshot?.repeat ?? 'off';
@@ -93,7 +95,56 @@ export function PlayerBar({
     }
   }, [trackId]);
 
-  const currentMs = dragMs ?? Math.min(positionMs, durationMs > 0 ? durationMs : positionMs);
+  // Local progress interpolation: ticks only while playing and the window is visible.
+  // The backend emits one `player-state` position tick per second; between ticks we
+  // extrapolate from the last snapshot position in the renderer, with zero IPC.
+  const [interpMs, setInterpMs] = useState(positionMs);
+  const anchorRef = useRef({ pos: positionMs, at: performance.now() });
+  useEffect(() => {
+    anchorRef.current = { pos: positionMs, at: performance.now() };
+    setInterpMs(positionMs);
+  }, [positionMs, trackId]);
+
+  useEffect(() => {
+    if (!playing) {
+      setInterpMs(positionMs);
+      return;
+    }
+    let timer = 0;
+    const stop = () => {
+      if (timer) {
+        window.clearTimeout(timer);
+        timer = 0;
+      }
+    };
+    const tick = () => {
+      timer = 0;
+      if (document.hidden) return;
+      const elapsed = performance.now() - anchorRef.current.at;
+      const next = anchorRef.current.pos + elapsed;
+      setInterpMs(durationMs > 0 ? Math.min(durationMs, next) : next);
+      timer = window.setTimeout(tick, 250);
+    };
+    const onVisibility = () => {
+      stop();
+      if (document.hidden) {
+        setInterpMs(positionMs);
+      } else {
+        anchorRef.current = { pos: positionMs, at: performance.now() };
+        tick();
+      }
+    };
+    if (!document.hidden) tick();
+    else setInterpMs(positionMs);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [playing, durationMs, positionMs, trackId]);
+
+  const livePosition = playing ? interpMs : positionMs;
+  const currentMs = dragMs ?? Math.min(livePosition, durationMs > 0 ? durationMs : livePosition);
   const seekMax = durationMs > 0 ? durationMs : 1;
   const seekValue = clamp(currentMs, 0, seekMax);
   const seekFill = durationMs > 0 ? clamp((seekValue / durationMs) * 100, 0, 100) : 0;
@@ -174,37 +225,47 @@ export function PlayerBar({
 
     let cancelled = false;
     let timer = 0;
-
-    const tick = async () => {
-      if (cancelled) return;
-      if (document.visibilityState === 'visible') {
-        try {
-          const levels = await api.getSpectrum();
-          if (!cancelled) {
-            levelsRef.current = levels;
-            drawBars(levels, true);
-          }
-        } catch {
-          // transient IPC errors are ignored; the next frame retries
-        }
-        timer = window.setTimeout(tick, 33);
-      } else {
-        drawBars(null, false);
-        timer = window.setTimeout(tick, 500);
+    const stop = () => {
+      if (timer) {
+        window.clearTimeout(timer);
+        timer = 0;
       }
     };
 
-    tick();
+    // ~24 FPS loop, only while playing and the window is visible. Zero IPC while hidden/paused.
+    const tick = async () => {
+      timer = 0;
+      if (cancelled || document.hidden) return;
+      try {
+        const levels = await api.getFftBars();
+        if (!cancelled && !document.hidden) {
+          levelsRef.current = levels;
+          drawBars(levels, true);
+        }
+      } catch {
+        // transient IPC errors are ignored; the next frame retries
+      }
+      if (!cancelled && !document.hidden) timer = window.setTimeout(tick, 42);
+    };
 
     const onVisibility = () => {
       if (cancelled) return;
-      if (document.visibilityState !== 'visible') drawBars(null, false);
+      if (document.hidden) {
+        stop();
+        drawBars(null, false);
+      } else {
+        stop();
+        void tick();
+      }
     };
+
+    if (!document.hidden) void tick();
+    else drawBars(null, false);
     document.addEventListener('visibilitychange', onVisibility);
 
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      stop();
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [playing, showFft, drawBars]);
@@ -335,23 +396,32 @@ export function PlayerBar({
         </div>
 
         <div className="now-playing">
-          {currentTrack?.artwork_url ? (
-            <Artwork url={currentTrack.artwork_url} className="np-art" iconSize={16} />
-          ) : (
-            <div className="np-art">
-              <div className="art-ph">
-                <MusicNoteIcon size={16} />
+          <button
+            type="button"
+            className="np-open"
+            disabled={!currentTrack}
+            title={currentTrack ? 'Открыть трек и комментарии' : undefined}
+            aria-label={currentTrack ? 'Открыть трек и комментарии' : undefined}
+            onClick={onOpenTrack}
+          >
+            {currentTrack?.artwork_url ? (
+              <Artwork url={currentTrack.artwork_url} className="np-art" iconSize={16} size="small" />
+            ) : (
+              <div className="np-art">
+                <div className="art-ph">
+                  <MusicNoteIcon size={16} />
+                </div>
+              </div>
+            )}
+            <div className="np-text">
+              <div className="np-title" title={currentTrack?.title ?? undefined}>
+                {currentTrack?.title ?? 'Ничего не играет'}
+              </div>
+              <div className="np-artist" title={currentTrack?.artist ?? undefined}>
+                {currentTrack?.artist ?? 'Выберите трек из библиотеки'}
               </div>
             </div>
-          )}
-          <div className="np-text">
-            <div className="np-title" title={currentTrack?.title ?? undefined}>
-              {currentTrack?.title ?? 'Ничего не играет'}
-            </div>
-            <div className="np-artist" title={currentTrack?.artist ?? undefined}>
-              {currentTrack?.artist ?? 'Выберите трек из библиотеки'}
-            </div>
-          </div>
+          </button>
         </div>
 
         <div className="player-shortcuts">

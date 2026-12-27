@@ -19,6 +19,7 @@ interface PlaylistViewProps {
   onSeek: (ms: number) => void;
   onEnqueue: (track: Track) => void;
   onPlayNext: (track: Track) => void;
+  onOpenTrack?: (track: Track) => void;
 }
 
 export function PlaylistView({
@@ -36,6 +37,7 @@ export function PlaylistView({
   onSeek,
   onEnqueue,
   onPlayNext,
+  onOpenTrack,
 }: PlaylistViewProps) {
   if (loading && !playlist) {
     return (
@@ -76,7 +78,7 @@ export function PlaylistView({
   return (
     <div className="view playlist-view">
       <header className="playlist-hero">
-        <Artwork url={cover} className="playlist-hero-art" iconSize={54} />
+        <Artwork url={cover} className="playlist-hero-art" iconSize={54} size="full" />
         <div className="playlist-hero-info">
           <div className="playlist-kicker">Плейлист</div>
           <h1 className="playlist-hero-title">{playlist.title}</h1>
@@ -127,6 +129,7 @@ export function PlaylistView({
                 onSeek={onSeek}
                 onEnqueue={onEnqueue}
                 onPlayNext={onPlayNext}
+                onOpenTrack={onOpenTrack}
               />
             );
           })}

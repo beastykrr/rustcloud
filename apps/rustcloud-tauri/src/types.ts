@@ -21,6 +21,7 @@ export interface Track {
   waveform_url: string | null;
   label_name: string | null;
   explicit: boolean;
+  comment_count?: number | null;
 }
 
 export interface Playlist {
@@ -33,6 +34,30 @@ export interface Playlist {
   permalink_url: string;
   is_album: boolean;
   tracks: Track[];
+  source?: 'own' | 'liked' | 'album' | string | null;
+}
+
+export interface Comment {
+  id: number;
+  body: string;
+  timestamp_ms: number;
+  created_at: string | null;
+  username: string;
+  avatar_url: string | null;
+  parent_id: number | null;
+}
+
+export interface CommentsPage {
+  comments: Comment[];
+  next_href: string | null;
+}
+
+export interface AccountStatus {
+  connected: boolean;
+  username: string | null;
+  user_id: number | null;
+  avatar_url: string | null;
+  minimize_to_tray: boolean;
 }
 
 export interface ProfileInfo {
@@ -48,6 +73,7 @@ export interface ProfileLibrary {
   playlists: Playlist[];
   followings: ProfileInfo[];
   errors: string[];
+  from_cache?: boolean;
 }
 
 export interface PersistedProfile {
@@ -78,6 +104,8 @@ export interface AppState {
   theme: ThemeSettings;
   volume: number;
   eq: EqState;
+  oauth_token?: string | null;
+  minimize_to_tray?: boolean;
 }
 
 export interface HistoryEntry {
@@ -102,15 +130,37 @@ export interface Snapshot {
   eq_enabled: boolean;
   device: string | null;
   spectrum: number[];
-  errors: string[];
+  errors?: string[];
+  /** True when the snapshot came from the `player-state` event (no embedded spectrum). */
+  from_event?: boolean;
 }
 
-export type NavTab = 'home' | 'library' | 'themes';
+/** Payload of the backend `player-state` event (emitted on change and 1 s while playing). */
+export interface PlayerStatePayload {
+  position_ms: number;
+  duration_ms: number;
+  playing: boolean;
+  phase: string;
+  current: number | null;
+  queue: string[];
+  queue_tracks: Track[];
+  error: string | null;
+  volume: number;
+  shuffle: boolean;
+  repeat: RepeatMode;
+  eq_gains: number[];
+  eq_enabled: boolean;
+  device: string | null;
+  errors?: string[];
+}
+
+export type NavTab = 'home' | 'feed' | 'library' | 'themes';
 
 export type LibrarySub = 'overview' | 'likes' | 'playlists' | 'following' | 'history';
 
 export type AppView =
   | { name: 'home' }
+  | { name: 'feed' }
   | { name: 'library' }
   | { name: 'themes' }
   | { name: 'search'; query: string }

@@ -1,6 +1,7 @@
 import type { Track } from '../types';
+import { formatCount } from '../format';
 import { Artwork } from './Artwork';
-import { PauseIcon, PlayIcon, PlusIcon } from './Icons';
+import { CommentIcon, PauseIcon, PlayIcon, PlusIcon } from './Icons';
 
 interface CoverCardProps {
   track: Track;
@@ -9,9 +10,18 @@ interface CoverCardProps {
   onPlay: (track: Track) => void;
   onTogglePause: () => void;
   onEnqueue: (track: Track) => void;
+  onOpenTrack?: (track: Track) => void;
 }
 
-export function CoverCard({ track, active, playing, onPlay, onTogglePause, onEnqueue }: CoverCardProps) {
+export function CoverCard({
+  track,
+  active,
+  playing,
+  onPlay,
+  onTogglePause,
+  onEnqueue,
+  onOpenTrack,
+}: CoverCardProps) {
   const handlePlay = () => {
     if (active) onTogglePause();
     else onPlay(track);
@@ -26,7 +36,7 @@ export function CoverCard({ track, active, playing, onPlay, onTogglePause, onEnq
         onClick={handlePlay}
         title={active && playing ? 'Пауза' : `Слушать ${track.title}`}
       >
-        <Artwork url={track.artwork_url} className="cover-art" iconSize={34} />
+        <Artwork url={track.artwork_url} className="cover-art" iconSize={34} size="small" />
         <button
           type="button"
           className="cover-play"
@@ -51,6 +61,23 @@ export function CoverCard({ track, active, playing, onPlay, onTogglePause, onEnq
         >
           <PlusIcon size={13} />
         </button>
+        {onOpenTrack && (
+          <button
+            type="button"
+            className="cover-comments"
+            title="Трек и комментарии"
+            aria-label={`Открыть трек и комментарии «${track.title}»`}
+            onClick={(event) => {
+              event.stopPropagation();
+              onOpenTrack(track);
+            }}
+          >
+            <CommentIcon size={13} />
+            {track.comment_count != null && track.comment_count > 0 && (
+              <span className="cover-comment-count">{formatCount(track.comment_count)}</span>
+            )}
+          </button>
+        )}
       </div>
       <div className="cover-title" title={track.title}>
         {track.title}

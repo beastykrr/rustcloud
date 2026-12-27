@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import { api, errText } from './api';
+import { artworkUrl } from './artwork';
 import type {
+  AccountStatus,
   AppState,
   AppView,
   HistoryEntry,
   LibrarySub,
   NavTab,
   PersistedProfile,
+  PlayerStatePayload,
   Playlist,
   ProfileLibrary,
   RepeatMode,
@@ -21,10 +25,12 @@ import { TitleBar } from './components/TitleBar';
 import { NavBar, ProfileModal } from './components/NavBar';
 import { LibraryView } from './components/LibraryView';
 import { HomeView } from './components/HomeView';
+import { FeedView } from './components/FeedView';
 import { PlaylistView } from './components/PlaylistView';
 import { SearchView } from './components/SearchView';
 import { ThemesView } from './components/ThemesView';
 import { PlayerBar } from './components/PlayerBar';
+import { TrackPanel } from './components/TrackPanel';
 import { EqPanel } from './components/EqPanel';
 import { QueueDrawer } from './components/QueueDrawer';
 import { Toasts } from './components/Toasts';
@@ -99,11 +105,19 @@ export default function App() {
 
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [profileBusy, setProfileBusy] = useState(false);
+  const [accountStatus, setAccountStatus] = useState<AccountStatus | null>(null);
 
   const [library, setLibrary] = useState<ProfileLibrary | null>(null);
   const [libraryLoading, setLibraryLoading] = useState(false);
   const [discover, setDiscover] = useState<Track[]>([]);
   const [discoverLoading, setDiscoverLoading] = useState(false);
+
+  const [feed, setFeed] = useState<Track[]>([]);
+  const [feedLoading, setFeedLoading] = useState(false);
+  const [feedError, setFeedError] = useState<string | null>(null);
+  const [feedReload, setFeedReload] = useState(0);
+
+  const [panelTrack, setPanelTrack] = useState<Track | null>(null);
 
   const [extractedColor, setExtractedColor] = useState<string | null>(null);
   const colorCache = useRef<Map<string, string>>(new Map());
@@ -154,10 +168,9 @@ export default function App() {
     }, 6500);
   }, []);
 
-  // ---- snapshot polling -----------------------------------------------------------------
-  const refreshSnapshot = useCallback(async () => {
-    try {
-      const next = await api.getSnapshot();
+  // ---- event-driven snapshot (no idle IPC polling) --------------------------------------
+  const applySnapshot = useCallback(
+    (next: Snapshot) => {
       setSnapshot(next);
       if (next.error) {
         if (next.error !== lastSnapError.current) {
@@ -177,29 +190,64 @@ export default function App() {
           return same ? prev : Array.from(next.eq_gains);
         });
       }
-    } catch {
-      // backend not ready or shutting down — the next tick retries
-    }
-  }, [pushToast]);
-
-  const poke = useCallback(
-    (ms = 80) => {
-      window.setTimeout(() => {
-        void refreshSnapshot();
-      }, ms);
     },
-    [refreshSnapshot],
+    [pushToast],
   );
 
+  const refreshSnapshot = useCallback(async () => {
+    try {
+      const next = await api.getSnapshot();
+      applySnapshot(next);
+    } catch {
+      // backend not ready or shutting down
+    }
+  }, [applySnapshot]);
+
+  // One boot fetch, then the backend pushes `player-state` on change and 1 s while playing.
   useEffect(() => {
     void refreshSnapshot();
-    const timer = window.setInterval(() => {
-      void refreshSnapshot();
-    }, 250);
-    return () => window.clearInterval(timer);
-  }, [refreshSnapshot]);
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    listen<PlayerStatePayload>('player-state', (event) => {
+      const payload = event.payload;
+      if (payload.error) {
+        if (payload.error !== lastSnapError.current) {
+          lastSnapError.current = payload.error;
+          pushToast('error', payload.error);
+        }
+      } else {
+        lastSnapError.current = null;
+      }
+      if (payload.errors && payload.errors.length > 0) {
+        payload.errors.forEach((message) => pushToast('error', message));
+      }
+      if (!eqDragging.current) {
+        setEqGains((prev) => {
+          const same =
+            prev.length === 10 &&
+            prev.every((value, index) => Math.abs(value - (payload.eq_gains[index] ?? 0)) < 0.01);
+          return same ? prev : Array.from(payload.eq_gains);
+        });
+      }
+      setSnapshot((prev) => ({
+        spectrum: prev?.spectrum ?? [],
+        ...payload,
+        errors: payload.errors ?? [],
+        from_event: true,
+      }));
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, [pushToast, refreshSnapshot]);
 
-  // ---- history polling ------------------------------------------------------------------
+  // ---- history (loaded on demand, not polled) ------------------------------------------
   const refreshHistory = useCallback(async () => {
     try {
       const entries = await api.listHistory();
@@ -211,24 +259,41 @@ export default function App() {
 
   useEffect(() => {
     void refreshHistory();
-    const timer = window.setInterval(() => {
-      void refreshHistory();
-    }, 2500);
-    return () => window.clearInterval(timer);
   }, [refreshHistory]);
+
+  // Refresh history shortly after the playing track changes (recorded by the backend observer).
+  const currentTrackIdForHistory = snapshot?.current ?? null;
+  useEffect(() => {
+    if (currentTrackIdForHistory === null) return;
+    const timer = window.setTimeout(() => void refreshHistory(), 900);
+    return () => window.clearTimeout(timer);
+  }, [currentTrackIdForHistory, refreshHistory]);
 
   // ---- library / discover ---------------------------------------------------------------
   const librarySeq = useRef(0);
   const loadLibrary = useCallback(
-    async (userId: number) => {
+    async (userId: number, force = false) => {
       const seq = ++librarySeq.current;
       setLibraryLoading(true);
       try {
-        const next = await api.getProfileLibrary(userId);
+        const next = force ? await api.refreshProfileLibrary(userId) : await api.getProfileLibrary(userId);
         if (librarySeq.current !== seq) return;
         setLibrary(next);
         if (next.errors && next.errors.length > 0) {
           next.errors.forEach((message) => pushToast('error', message));
+        }
+        // Cached payload: keep showing it and sync fresh data from SoundCloud in the background.
+        if (!force && next.from_cache) {
+          try {
+            const fresh = await api.refreshProfileLibrary(userId);
+            if (librarySeq.current !== seq) return;
+            setLibrary(fresh);
+            if (fresh.errors && fresh.errors.length > 0) {
+              fresh.errors.forEach((message) => pushToast('error', message));
+            }
+          } catch (err) {
+            if (librarySeq.current === seq) pushToast('error', errText(err));
+          }
         }
       } catch (err) {
         if (librarySeq.current !== seq) return;
@@ -274,10 +339,47 @@ export default function App() {
         if (!cancelled) setBooted(true);
       }
     })();
+    api
+      .getAccountStatus()
+      .then((status) => {
+        if (!cancelled) setAccountStatus(status);
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
   }, [pushToast]);
+
+  // Feed: load when the Feed tab is active and OAuth is connected.
+  const feedActive = nav.view.name === 'feed' && !!accountStatus?.connected;
+  useEffect(() => {
+    if (!feedActive) {
+      setFeed([]);
+      setFeedError(null);
+      setFeedLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setFeedLoading(true);
+    setFeedError(null);
+    api
+      .getFeed()
+      .then((tracks) => {
+        if (!cancelled) setFeed(tracks);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setFeedError(errText(err));
+          setFeed([]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setFeedLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [feedActive, feedReload]);
 
   // Fetch profile library once the profile is known.
   const profileUserId = profile?.user_id ?? null;
@@ -324,32 +426,33 @@ export default function App() {
   const eqEnabled = snapshot?.eq_enabled ?? false;
   const activeTrackId = currentTrack?.id ?? null;
 
-  const artworkUrl = currentTrack?.artwork_url ?? null;
+  const artworkRaw = currentTrack?.artwork_url ?? null;
+  const artworkFull = artworkUrl(artworkRaw, 'full');
   const currentTrackId = currentTrack?.id ?? null;
 
   useEffect(() => {
     if (!theme.dynamicCover) return;
-    if (!artworkUrl) {
+    if (!artworkFull) {
       setExtractedColor(null);
       return;
     }
-    const cached = colorCache.current.get(artworkUrl);
+    const cached = colorCache.current.get(artworkFull);
     if (cached) {
       setExtractedColor(cached);
       return;
     }
     const seq = ++extractSeq.current;
     api
-      .extractArtworkColor(artworkUrl)
+      .extractArtworkColor(artworkFull)
       .then(([r, g, b]) => {
         const hex = rgbToHex([r, g, b]);
-        colorCache.current.set(artworkUrl, hex);
+        colorCache.current.set(artworkFull, hex);
         if (extractSeq.current === seq) setExtractedColor(hex);
       })
       .catch(() => {
         if (extractSeq.current === seq) setExtractedColor(null);
       });
-  }, [currentTrackId, artworkUrl, theme.dynamicCover]);
+  }, [currentTrackId, artworkFull, theme.dynamicCover]);
 
   // ---- custom CSS -----------------------------------------------------------------------
   const refreshThemes = useCallback(async (): Promise<string[]> => {
@@ -552,7 +655,7 @@ export default function App() {
         setProfileModalOpen(false);
         pushToast('info', `Профиль подключён: ${info.username}`);
         navigate({ name: 'library' });
-        void loadLibrary(info.id);
+        void loadLibrary(info.id, true);
       } catch (err) {
         pushToast('error', errText(err));
       } finally {
@@ -562,23 +665,91 @@ export default function App() {
     [navigate, loadLibrary, pushToast],
   );
 
+  const loginOauth = useCallback(
+    async (token: string) => {
+      setProfileBusy(true);
+      try {
+        const status = await api.loginOauth(token);
+        setAccountStatus(status);
+        if (status.username && status.user_id) {
+          setProfile({ username: status.username, user_id: status.user_id, avatar_url: status.avatar_url });
+          void loadLibrary(status.user_id, true);
+        }
+        setProfileModalOpen(false);
+        setFeedReload((value) => value + 1);
+        pushToast('info', `OAuth подключён: ${status.username ?? 'SoundCloud'}`);
+      } catch (err) {
+        pushToast('error', errText(err));
+      } finally {
+        setProfileBusy(false);
+      }
+    },
+    [loadLibrary, pushToast],
+  );
+
+  const logoutOauth = useCallback(async () => {
+    setProfileBusy(true);
+    try {
+      const status = await api.logoutOauth();
+      setAccountStatus(status);
+      setFeed([]);
+      setFeedError(null);
+      pushToast('info', 'OAuth-токен удалён');
+    } catch (err) {
+      pushToast('error', errText(err));
+    } finally {
+      setProfileBusy(false);
+    }
+  }, [pushToast]);
+
+  const setMinimizeToTray = useCallback(
+    async (enabled: boolean) => {
+      setAccountStatus((prev) => (prev ? { ...prev, minimize_to_tray: enabled } : prev));
+      try {
+        await api.setMinimizeToTray(enabled);
+      } catch (err) {
+        setAccountStatus((prev) => (prev ? { ...prev, minimize_to_tray: !enabled } : prev));
+        pushToast('error', errText(err));
+      }
+    },
+    [pushToast],
+  );
+
+  const openScSettings = useCallback(async () => {
+    try {
+      await api.openScSettings();
+    } catch (err) {
+      pushToast('error', errText(err));
+    }
+  }, [pushToast]);
+
+  const openExternal = useCallback(
+    async (url: string) => {
+      try {
+        await api.openSoundcloudUrl(url);
+      } catch (err) {
+        pushToast('error', errText(err));
+      }
+    },
+    [pushToast],
+  );
+
   // ---- playback actions -----------------------------------------------------------------
+  // All state changes come back through the backend `player-state` event; no polling here.
   const playTrack = useCallback(
     async (track: Track) => {
       try {
         await api.playTrack(track);
-        poke(50);
-        window.setTimeout(() => void refreshSnapshot(), 350);
         window.setTimeout(() => void refreshHistory(), 700);
       } catch (err) {
         pushToast('error', errText(err));
       }
     },
-    [poke, pushToast, refreshSnapshot, refreshHistory],
+    [pushToast, refreshHistory],
   );
 
-  const playAll = useCallback(
-    async (tracks: Track[]) => {
+  const startPlaylist = useCallback(
+    async (tracks: Track[], shuffled: boolean) => {
       const playable = tracks.filter(
         (track) =>
           track.id > 0 &&
@@ -590,6 +761,12 @@ export default function App() {
         pushToast('error', 'В плейлисте нет доступных для воспроизведения треков');
         return;
       }
+      if (shuffled) {
+        for (let i = playable.length - 1; i > 0; i -= 1) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [playable[i], playable[j]] = [playable[j], playable[i]];
+        }
+      }
       const first = playable[0];
       const rest = playable.slice(1, 60);
       try {
@@ -598,10 +775,8 @@ export default function App() {
         pushToast('error', errText(err));
         return;
       }
-      poke(50);
-      window.setTimeout(() => void refreshSnapshot(), 350);
       window.setTimeout(() => void refreshHistory(), 700);
-      pushToast('info', `Плейлист запущен: ${first.title}`);
+      pushToast('info', `${shuffled ? 'Перемешано' : 'Плейлист запущен'}: ${first.title}`);
       void (async () => {
         for (const track of rest) {
           try {
@@ -612,29 +787,41 @@ export default function App() {
         }
       })();
     },
-    [poke, pushToast, refreshSnapshot, refreshHistory],
+    [pushToast, refreshHistory],
+  );
+
+  const playAll = useCallback(
+    (tracks: Track[]) => {
+      void startPlaylist(tracks, false);
+    },
+    [startPlaylist],
+  );
+
+  const shufflePlay = useCallback(
+    (tracks: Track[]) => {
+      void startPlaylist(tracks, true);
+    },
+    [startPlaylist],
   );
 
   const togglePause = useCallback(async () => {
     try {
       await api.togglePause();
-      poke(50);
     } catch (err) {
       pushToast('error', errText(err));
     }
-  }, [poke, pushToast]);
+  }, [pushToast]);
 
   const enqueueTrack = useCallback(
     async (track: Track) => {
       try {
         await api.enqueueTrack(track);
         pushToast('info', `Добавлено в очередь: ${track.title}`);
-        poke(60);
       } catch (err) {
         pushToast('error', errText(err));
       }
     },
-    [poke, pushToast],
+    [pushToast],
   );
 
   const playNext = useCallback(
@@ -642,42 +829,38 @@ export default function App() {
       try {
         await api.playNext(track);
         pushToast('info', `Играет следующим: ${track.title}`);
-        poke(60);
       } catch (err) {
         pushToast('error', errText(err));
       }
     },
-    [poke, pushToast],
+    [pushToast],
   );
 
   const playerNext = useCallback(async () => {
     try {
       await api.next();
-      poke(80);
     } catch (err) {
       pushToast('error', errText(err));
     }
-  }, [poke, pushToast]);
+  }, [pushToast]);
 
   const playerPrev = useCallback(async () => {
     try {
       await api.prev();
-      poke(80);
     } catch (err) {
       pushToast('error', errText(err));
     }
-  }, [poke, pushToast]);
+  }, [pushToast]);
 
   const seek = useCallback(
     async (ms: number) => {
       try {
         await api.seek(ms);
-        poke(100);
       } catch (err) {
         pushToast('error', errText(err));
       }
     },
-    [poke, pushToast],
+    [pushToast],
   );
 
   const setVolume = useCallback(
@@ -691,70 +874,63 @@ export default function App() {
     const next = !(snapshot?.shuffle ?? false);
     try {
       await api.setShuffle(next);
-      poke(60);
     } catch (err) {
       pushToast('error', errText(err));
     }
-  }, [snapshot?.shuffle, poke, pushToast]);
+  }, [snapshot?.shuffle, pushToast]);
 
   const cycleRepeat = useCallback(async () => {
     const current = snapshot?.repeat ?? 'off';
     const next: RepeatMode = current === 'off' ? 'all' : current === 'all' ? 'one' : 'off';
     try {
       await api.setRepeat(next);
-      poke(60);
     } catch (err) {
       pushToast('error', errText(err));
     }
-  }, [snapshot?.repeat, poke, pushToast]);
+  }, [snapshot?.repeat, pushToast]);
 
   // ---- queue actions --------------------------------------------------------------------
   const queueRemove = useCallback(
     async (index: number) => {
       try {
         await api.queueRemove(index);
-        poke(50);
       } catch (err) {
         pushToast('error', errText(err));
       }
     },
-    [poke, pushToast],
+    [pushToast],
   );
 
   const queueJump = useCallback(
     async (index: number) => {
       try {
         await api.queueJump(index);
-        poke(50);
-        window.setTimeout(() => void refreshSnapshot(), 300);
         window.setTimeout(() => void refreshHistory(), 700);
       } catch (err) {
         pushToast('error', errText(err));
       }
     },
-    [poke, pushToast, refreshSnapshot, refreshHistory],
+    [pushToast, refreshHistory],
   );
 
   const queueClear = useCallback(async () => {
     try {
       await api.queueClear();
-      poke(50);
     } catch (err) {
       pushToast('error', errText(err));
     }
-  }, [poke, pushToast]);
+  }, [pushToast]);
 
   // ---- equaliser ------------------------------------------------------------------------
   const eqSetEnabled = useCallback(
     async (on: boolean) => {
       try {
         await api.eqSetEnabled(on);
-        poke(60);
       } catch (err) {
         pushToast('error', errText(err));
       }
     },
-    [poke, pushToast],
+    [pushToast],
   );
 
   const eqSetBand = useCallback(
@@ -774,16 +950,14 @@ export default function App() {
       const preset = EQ_PRESETS.find((item) => item.key === key);
       if (preset) setEqGains([...preset.gains]);
       api.eqApplyPreset(key).catch((err) => pushToast('error', errText(err)));
-      poke(80);
     },
-    [poke, pushToast],
+    [pushToast],
   );
 
   const eqReset = useCallback(() => {
     setEqGains(new Array(10).fill(0));
     api.eqReset().catch((err) => pushToast('error', errText(err)));
-    poke(80);
-  }, [poke, pushToast]);
+  }, [pushToast]);
 
   // ---- local likes / history ------------------------------------------------------------
   const toggleLike = useCallback(async () => {
@@ -796,10 +970,17 @@ export default function App() {
           : prev.filter((track) => track.id !== currentTrack.id),
       );
       pushToast('info', liked ? `Добавлено в лайки: ${currentTrack.title}` : `Убрано из лайков: ${currentTrack.title}`);
+      // Mirror to the SoundCloud account when OAuth is connected (best-effort).
+      const account = accountStatus;
+      if (account?.connected && account.user_id && currentTrack.id > 0) {
+        api.setTrackLike(account.user_id, currentTrack.id, liked).catch((err) => {
+          pushToast('error', `SoundCloud: ${errText(err)}`);
+        });
+      }
     } catch (err) {
       pushToast('error', errText(err));
     }
-  }, [currentTrack, pushToast]);
+  }, [currentTrack, accountStatus, pushToast]);
 
   const clearHistory = useCallback(async () => {
     try {
@@ -814,9 +995,13 @@ export default function App() {
   const refreshCurrent = useCallback(() => {
     const view = nav.view;
     if (view.name === 'library') {
-      if (profile) void loadLibrary(profile.user_id);
+      if (profile) void loadLibrary(profile.user_id, true);
       void refreshHistory();
       if (discover.length === 0) void loadDiscover();
+      return;
+    }
+    if (view.name === 'feed') {
+      setFeedReload((value) => value + 1);
       return;
     }
     if (view.name === 'home') {
@@ -859,12 +1044,40 @@ export default function App() {
     EQ_PRESETS.find((preset) => preset.gains.every((gain, index) => Math.abs(gain - (eqGains[index] ?? 0)) < 0.05))
       ?.key ?? null;
   const activeTab: NavTab | null =
-    nav.view.name === 'home' || nav.view.name === 'library' || nav.view.name === 'themes'
+    nav.view.name === 'home' ||
+    nav.view.name === 'feed' ||
+    nav.view.name === 'library' ||
+    nav.view.name === 'themes'
       ? nav.view.name
       : nav.view.name === 'playlist'
         ? 'library'
         : null;
   const queueCount = queueTracks.length;
+
+  // ---- track panel / comments -----------------------------------------------------------
+  const openTrack = useCallback((track: Track) => {
+    setPanelTrack(track);
+  }, []);
+
+  const seekToTrack = useCallback(
+    async (track: Track, ms: number) => {
+      const target = Math.max(0, Math.round(ms));
+      if (currentTrack?.id === track.id) {
+        await seek(target);
+        return;
+      }
+      try {
+        await api.playTrack(track);
+        // Give the player a moment to switch streams before applying the seek position.
+        await new Promise((resolve) => window.setTimeout(resolve, 200));
+        await api.seek(target);
+        window.setTimeout(() => void refreshHistory(), 700);
+      } catch (err) {
+        pushToast('error', errText(err));
+      }
+    },
+    [currentTrack?.id, seek, refreshHistory, pushToast],
+  );
 
   return (
     <div className="app-shell">
@@ -912,10 +1125,37 @@ export default function App() {
               onTogglePause={() => void togglePause()}
               onEnqueue={(track) => void enqueueTrack(track)}
               onPlayNext={(track) => void playNext(track)}
+              onOpenTrack={openTrack}
               onOpenPlaylist={(id) => navigate({ name: 'playlist', id })}
               onConnectProfile={() => setProfileModalOpen(true)}
               onClearHistory={() => void clearHistory()}
               onSearch={(query) => void runSearch(query)}
+              onPlayAll={playAll}
+              onShuffle={shufflePlay}
+              onRefreshLibrary={() => {
+                if (profile) void loadLibrary(profile.user_id, true);
+              }}
+            />
+          )}
+
+          {nav.view.name === 'feed' && (
+            <FeedView
+              connected={!!accountStatus?.connected}
+              tracks={feed}
+              loading={feedLoading}
+              error={feedError}
+              activeTrackId={activeTrackId}
+              playing={playing}
+              positionMs={snapshot?.position_ms ?? 0}
+              durationMs={snapshot?.duration_ms ?? 0}
+              onRefresh={() => setFeedReload((value) => value + 1)}
+              onConnect={() => setProfileModalOpen(true)}
+              onPlay={(track) => void playTrack(track)}
+              onTogglePause={() => void togglePause()}
+              onSeek={(ms) => void seek(ms)}
+              onEnqueue={(track) => void enqueueTrack(track)}
+              onPlayNext={(track) => void playNext(track)}
+              onOpenTrack={openTrack}
             />
           )}
 
@@ -933,6 +1173,7 @@ export default function App() {
               onPlay={(track) => void playTrack(track)}
               onTogglePause={() => void togglePause()}
               onEnqueue={(track) => void enqueueTrack(track)}
+              onOpenTrack={openTrack}
             />
           )}
 
@@ -970,6 +1211,7 @@ export default function App() {
               onSeek={(ms) => void seek(ms)}
               onEnqueue={(track) => void enqueueTrack(track)}
               onPlayNext={(track) => void playNext(track)}
+              onOpenTrack={openTrack}
             />
           )}
 
@@ -983,12 +1225,13 @@ export default function App() {
               positionMs={snapshot?.position_ms ?? 0}
               durationMs={snapshot?.duration_ms ?? 0}
               onRetry={() => setPlaylistReload((value) => value + 1)}
-              onPlayAll={(tracks) => void playAll(tracks)}
+              onPlayAll={playAll}
               onPlay={(track) => void playTrack(track)}
               onTogglePause={() => void togglePause()}
               onSeek={(ms) => void seek(ms)}
               onEnqueue={(track) => void enqueueTrack(track)}
               onPlayNext={(track) => void playNext(track)}
+              onOpenTrack={openTrack}
             />
           )}
         </div>
@@ -1011,7 +1254,27 @@ export default function App() {
         onToggleEq={() => setEqOpen((open) => !open)}
         onToggleQueue={() => setQueueOpen((open) => !open)}
         onToggleLike={() => void toggleLike()}
+        onOpenTrack={() => {
+          if (currentTrack) setPanelTrack(currentTrack);
+        }}
       />
+
+      {panelTrack && (
+        <TrackPanel
+          key={panelTrack.id}
+          track={panelTrack}
+          isCurrent={activeTrackId === panelTrack.id}
+          playing={playing}
+          positionMs={snapshot?.position_ms ?? 0}
+          durationMs={snapshot?.duration_ms ?? 0}
+          oauthConnected={!!accountStatus?.connected}
+          onClose={() => setPanelTrack(null)}
+          onPlay={(track) => void playTrack(track)}
+          onTogglePause={() => void togglePause()}
+          onSeekTo={(track, ms) => void seekToTrack(track, ms)}
+          onOpenExternal={(url) => void openExternal(url)}
+        />
+      )}
 
       {eqOpen && (
         <EqPanel
@@ -1025,7 +1288,6 @@ export default function App() {
           }}
           onBandDragEnd={() => {
             eqDragging.current = false;
-            poke(40);
           }}
           onApplyPreset={eqApplyPreset}
           onReset={eqReset}
@@ -1048,8 +1310,13 @@ export default function App() {
         open={profileModalOpen}
         busy={profileBusy}
         initialUsername={profile?.username}
+        status={accountStatus}
         onClose={() => setProfileModalOpen(false)}
-        onSubmit={(input) => void connectProfile(input)}
+        onSubmitUsername={(input) => void connectProfile(input)}
+        onSubmitToken={(token) => void loginOauth(token)}
+        onLogout={() => void logoutOauth()}
+        onSetMinimizeToTray={(enabled) => void setMinimizeToTray(enabled)}
+        onOpenScSettings={() => void openScSettings()}
       />
 
       <Toasts items={toasts} onDismiss={dismissToast} />

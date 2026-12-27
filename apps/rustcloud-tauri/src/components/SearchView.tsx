@@ -3,7 +3,7 @@ import type { MouseEvent } from 'react';
 import type { HistoryEntry, Track } from '../types';
 import { clamp, formatCount, formatDuration } from '../format';
 import { Artwork } from './Artwork';
-import { MusicNoteIcon, NextIcon, PauseIcon, PlayCountIcon, PlayIcon, PlusIcon } from './Icons';
+import { CommentIcon, MusicNoteIcon, NextIcon, PauseIcon, PlayCountIcon, PlayIcon, PlusIcon } from './Icons';
 
 interface SearchViewProps {
   searchedQuery: string;
@@ -21,6 +21,7 @@ interface SearchViewProps {
   onSeek: (ms: number) => void;
   onEnqueue: (track: Track) => void;
   onPlayNext: (track: Track) => void;
+  onOpenTrack?: (track: Track) => void;
 }
 
 const QUICK_TAGS = ['Phonk', 'Lo-Fi', 'Electronic', 'Hip-Hop', 'Synthwave', 'Ambient', 'Rock'];
@@ -50,6 +51,7 @@ export interface TrackRowProps {
   onSeek: (ms: number) => void;
   onEnqueue: (track: Track) => void;
   onPlayNext: (track: Track) => void;
+  onOpenTrack?: (track: Track) => void;
 }
 
 export const TrackRow = memo(function TrackRow({
@@ -63,6 +65,7 @@ export const TrackRow = memo(function TrackRow({
   onSeek,
   onEnqueue,
   onPlayNext,
+  onOpenTrack,
 }: TrackRowProps) {
   const heights = useMemo(() => waveHeights(track.id), [track.id]);
   const total = durationMs > 0 ? durationMs : track.duration_ms;
@@ -147,6 +150,19 @@ export const TrackRow = memo(function TrackRow({
             <NextIcon size={12} />
             Играть следующим
           </button>
+          {onOpenTrack && (
+            <button
+              type="button"
+              className="mini-btn"
+              title="Трек и комментарии"
+              onClick={() => onOpenTrack(track)}
+            >
+              <CommentIcon size={12} />
+              {track.comment_count != null && track.comment_count > 0
+                ? formatCount(track.comment_count)
+                : 'Комментарии'}
+            </button>
+          )}
           <span className="play-count" title="Количество прослушиваний">
             <PlayCountIcon size={10} />
             {formatCount(track.playback_count)}
@@ -191,6 +207,7 @@ export function SearchView({
   onSeek,
   onEnqueue,
   onPlayNext,
+  onOpenTrack,
 }: SearchViewProps) {
   const showStart = !searchedQuery && !searching && results.length === 0;
   const recent = history.slice(0, 6);
@@ -286,6 +303,7 @@ export function SearchView({
                 onSeek={onSeek}
                 onEnqueue={onEnqueue}
                 onPlayNext={onPlayNext}
+                onOpenTrack={onOpenTrack}
               />
             );
           })}

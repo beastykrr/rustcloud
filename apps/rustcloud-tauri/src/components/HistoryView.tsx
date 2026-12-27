@@ -1,7 +1,7 @@
 import type { HistoryEntry, Track } from '../types';
 import { formatCount, formatDuration, formatPlayedAt } from '../format';
 import { Artwork } from './Artwork';
-import { MusicNoteIcon, NextIcon, PauseIcon, PlayCountIcon, PlayIcon, PlusIcon } from './Icons';
+import { CommentIcon, MusicNoteIcon, NextIcon, PauseIcon, PlayCountIcon, PlayIcon, PlusIcon } from './Icons';
 
 interface HistoryViewProps {
   embedded?: boolean;
@@ -12,6 +12,7 @@ interface HistoryViewProps {
   onTogglePause: () => void;
   onEnqueue: (track: Track) => void;
   onPlayNext: (track: Track) => void;
+  onOpenTrack?: (track: Track) => void;
   onClear: () => void;
 }
 
@@ -24,6 +25,7 @@ export function HistoryView({
   onTogglePause,
   onEnqueue,
   onPlayNext,
+  onOpenTrack,
   onClear,
 }: HistoryViewProps) {
   return (
@@ -127,6 +129,20 @@ export function HistoryView({
                     >
                       <NextIcon size={13} />
                     </button>
+                    {onOpenTrack && (
+                      <button
+                        type="button"
+                        className="icon-btn small-btn"
+                        title="Трек и комментарии"
+                        aria-label={`Открыть трек и комментарии «${track.title}»`}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onOpenTrack(track);
+                        }}
+                      >
+                        <CommentIcon size={13} />
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>

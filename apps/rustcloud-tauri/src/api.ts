@@ -1,6 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
+  AccountStatus,
   AppState,
+  Comment,
+  CommentsPage,
   HistoryEntry,
   Playlist,
   ProfileInfo,
@@ -36,6 +39,7 @@ export const api = {
 
   getSnapshot: () => invoke<Snapshot>('get_snapshot'),
   getSpectrum: () => invoke<number[]>('get_spectrum'),
+  getFftBars: () => invoke<number[]>('get_fft_bars'),
 
   listThemes: () => invoke<string[]>('list_themes'),
   readCustomCss: (name: string) => invoke<string>('read_custom_css', { name }),
@@ -49,8 +53,31 @@ export const api = {
     invoke<ProfileInfo>('connect_profile', { username_or_url: usernameOrUrl }),
   getProfileLibrary: (userId: number) =>
     invoke<ProfileLibrary>('get_profile_library', { user_id: userId }),
+  refreshProfileLibrary: (userId: number) =>
+    invoke<ProfileLibrary>('refresh_profile_library', { user_id: userId }),
   getPlaylistTracks: (playlistId: number) =>
     invoke<Playlist>('get_playlist_tracks', { playlist_id: playlistId }),
+  getTrackComments: (trackId: number, cursor?: string | null) =>
+    invoke<CommentsPage>('get_track_comments', { track_id: trackId, cursor: cursor ?? null }),
+  postTrackComment: (trackId: number, body: string, timestampMs: number) =>
+    invoke<Comment>('post_track_comment', {
+      track_id: trackId,
+      body,
+      timestamp_ms: Math.max(0, Math.round(timestampMs)),
+    }),
+  getTrackWaveform: (waveformUrl: string) =>
+    invoke<number[]>('get_track_waveform', { waveform_url: waveformUrl }),
+  getFeed: () => invoke<Track[]>('get_feed'),
+  getPlayHistory: () => invoke<Track[]>('get_play_history'),
+  setTrackLike: (userId: number, trackId: number, liked: boolean) =>
+    invoke<void>('set_track_like', { user_id: userId, track_id: trackId, liked }),
+  getAccountStatus: () => invoke<AccountStatus>('get_account_status'),
+  loginOauth: (token: string) => invoke<AccountStatus>('login_oauth', { token }),
+  logoutOauth: () => invoke<AccountStatus>('logout_oauth'),
+  setMinimizeToTray: (enabled: boolean) => invoke<void>('set_minimize_to_tray', { enabled }),
+  openSoundcloudUrl: (url: string) => invoke<void>('open_soundcloud_url', { url }),
+  openScSettings: () => invoke<void>('open_sc_settings'),
+
   getDiscoverTracks: () => invoke<Track[]>('get_discover_tracks'),
   extractArtworkColor: (url: string) =>
     invoke<[number, number, number]>('extract_artwork_color', { url }),

@@ -346,3 +346,40 @@ export function UserIcon(props: IconProps) {
     </svg>
   );
 }
+
+export function CommentIcon(props: IconProps) {
+  return (
+    <svg {...base(props.size ?? 15, props.className, props.style)}>
+      <path d="M4 5.5h16a1 1 0 011 1v9a1 1 0 01-1 1H9.5L5 20.5v-4H4a1 1 0 01-1-1v-9a1 1 0 011-1z" />
+    </svg>
+  );
+}
+
+export function ExternalIcon(props: IconProps) {
+  return (
+    <svg {...base(props.size ?? 14, props.className, props.style)}>
+      <path d="M14 4h6v6" />
+      <path d="M20 4l-9 9" />
+      <path d="M10 6H5a1 1 0 00-1 1v12a1 1 0 001 1h12a1 1 0 001-1v-5" />
+    </svg>
+  );
+}
+
+export function EyeIcon(props: IconProps) {
+  return (
+    <svg {...base(props.size ?? 15, props.className, props.style)}>
+      <path d="M2.5 12s3.6-6.5 9.5-6.5S21.5 12 21.5 12 17.9 18.5 12 18.5 2.5 12 2.5 12z" />
+      <circle cx="12" cy="12" r="2.6" />
+    </svg>
+  );
+}
+
+export function EyeOffIcon(props: IconProps) {
+  return (
+    <svg {...base(props.size ?? 15, props.className, props.style)}>
+      <path d="M4 4l16 16" />
+      <path d="M9.8 5.8A9.7 9.7 0 0112 5.5c5.9 0 9.5 6.5 9.5 6.5a16.9 16.9 0 01-3 3.9M6.2 7.5A16.4 16.4 0 002.5 12s3.6 6.5 9.5 6.5c1.2 0 2.3-.3 3.3-.7" />
+      <path d="M9.9 9.9a3 3 0 004.2 4.2" />
+    </svg>
+  );
+}
