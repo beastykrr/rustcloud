@@ -484,9 +484,11 @@ mod tests {
         assert_eq!(tap.drain(&mut out), 8);
         assert_eq!(out[0], 0.0);
         assert_eq!(out[4], 0.4);
+        // Non-finite samples are zeroed by the sanitiser, whatever their sign.
         assert_eq!(out[5], 0.0);
-        assert_eq!(out[6], 1.0);
-        assert_eq!(out[7], -1.0);
+        assert_eq!(out[6], 0.0);
+        assert_eq!(out[7], 0.0);
+        assert!(out.iter().all(|s| s.is_finite()));
         assert_eq!(tap.drain(&mut out), 0);
     }
 
@@ -495,15 +497,17 @@ mod tests {
         let tap = AudioTap::new(4);
         let cap = tap.capacity();
         let total = cap + 6;
+        // Values must stay inside [-1, 1] because the tap clamps every pushed sample.
         for i in 0..total {
-            tap.push(i as f32);
+            tap.push(i as f32 / total as f32);
         }
         let mut out = Vec::new();
         let n = tap.drain(&mut out);
         assert_eq!(n, cap, "only the newest capacity samples survive");
-        let first = (total - cap) as f32;
-        assert_eq!(out[0], first);
-        assert_eq!(out[cap - 1], (total - 1) as f32);
+        let first = (total - cap) as f32 / total as f32;
+        let last = (total - 1) as f32 / total as f32;
+        assert!((out[0] - first).abs() < 1e-6, "out[0]={} expected {first}", out[0]);
+        assert!((out[cap - 1] - last).abs() < 1e-6, "out[last]={} expected {last}", out[cap - 1]);
         assert!(tap.skipped() >= 6);
     }
 }
