@@ -1,5 +1,14 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { HistoryEntry, RepeatMode, Snapshot, Track } from './types';
+import type {
+  AppState,
+  HistoryEntry,
+  Playlist,
+  ProfileInfo,
+  ProfileLibrary,
+  RepeatMode,
+  Snapshot,
+  Track,
+} from './types';
 
 export const api = {
   searchTracks: (query: string) => invoke<Track[]>('search_tracks', { query }),
@@ -35,6 +44,20 @@ export const api = {
 
   listHistory: () => invoke<HistoryEntry[]>('list_history'),
   clearHistory: () => invoke<void>('clear_history'),
+
+  connectProfile: (usernameOrUrl: string) =>
+    invoke<ProfileInfo>('connect_profile', { username_or_url: usernameOrUrl }),
+  getProfileLibrary: (userId: number) =>
+    invoke<ProfileLibrary>('get_profile_library', { user_id: userId }),
+  getPlaylistTracks: (playlistId: number) =>
+    invoke<Playlist>('get_playlist_tracks', { playlist_id: playlistId }),
+  getDiscoverTracks: () => invoke<Track[]>('get_discover_tracks'),
+  extractArtworkColor: (url: string) =>
+    invoke<[number, number, number]>('extract_artwork_color', { url }),
+
+  loadAppState: () => invoke<AppState>('load_app_state'),
+  saveAppState: (data: AppState) => invoke<void>('save_app_state', { data }),
+  toggleLocalLike: (track: Track) => invoke<boolean>('toggle_local_like', { track }),
 };
 
 export function errText(err: unknown): string {

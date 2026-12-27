@@ -330,6 +330,49 @@ pub fn parse_track(v: &Value) -> Track {
     }
 }
 
+/// Normalise a username / vanity path / profile URL into a URL suitable for `/resolve`.
+pub fn profile_url(input: &str) -> Option<String> {
+    let trimmed = input.trim().trim_start_matches('@').trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        return Some(trimmed.to_string());
+    }
+    if let Some(idx) = lower.find("soundcloud.com") {
+        let rest = trimmed[idx..].trim_start_matches("soundcloud.com").trim_matches('/');
+        if rest.is_empty() {
+            return None;
+        }
+        return Some(format!("https://soundcloud.com/{rest}"));
+    }
+    let name = trimmed.split(['?', '#', '/']).next().unwrap_or("").trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(format!("https://soundcloud.com/{name}"))
+    }
+}
+
+/// Chart responses wrap each entry as `{ "track": {...}, "score": N }`; tolerate bare tracks too.
+pub fn parse_chart_tracks(v: &Value) -> Vec<Track> {
+    v["collection"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|item| {
+                    let t = if item.get("track").is_some() { &item["track"] } else { item };
+                    if t["id"].as_u64().unwrap_or(0) == 0 {
+                        return None;
+                    }
+                    Some(parse_track(t))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn parse_playlist(v: &Value) -> Playlist {
     let tracks: Vec<Track> = v["tracks"].as_array().map(|a| a.iter().filter(|t| t["id"].is_u64()).map(parse_track).collect()).unwrap_or_default();
     let duration = v["duration"].as_u64().unwrap_or_else(|| tracks.iter().map(|t| t.duration_ms).sum());
@@ -599,6 +642,74 @@ impl SoundCloudClient {
         Ok(Page { items, next: v["next_href"].as_str().map(str::to_string) })
     }
 
+    /// Resolve a SoundCloud profile from a username, vanity path or full profile URL.
+    /// Falls back to user search when a bare username cannot be resolved directly.
+    pub fn resolve_user(&self, input: &str) -> Result<User, NetError> {
+        let Some(url) = profile_url(input) else {
+            return Err(NetError::NotFound);
+        };
+        let trimmed = input.trim().trim_start_matches('@').trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let looks_like_url =
+            lower.starts_with("http://") || lower.starts_with("https://") || lower.contains("soundcloud.com");
+        let resolve_result = self.resolve(&url);
+        if let Ok(v) = &resolve_result {
+            let kind = v["kind"].as_str().unwrap_or("");
+            if kind == "user" || (kind.is_empty() && v["username"].is_string()) {
+                let user = parse_user(v);
+                if user.id.0 != 0 {
+                    return Ok(user);
+                }
+            }
+        }
+        if !looks_like_url {
+            let query = trimmed.split(['?', '#', '/']).next().unwrap_or(trimmed).trim();
+            if !query.is_empty() {
+                let page = self.search_users(query, 10)?;
+                if let Some(user) = page
+                    .items
+                    .iter()
+                    .find(|u| u.id.0 != 0 && u.username.eq_ignore_ascii_case(query))
+                    .cloned()
+                {
+                    return Ok(user);
+                }
+                if let Some(user) = page.items.into_iter().find(|u| u.id.0 != 0) {
+                    return Ok(user);
+                }
+            }
+        }
+        match resolve_result {
+            Err(e) => Err(e),
+            Ok(_) => Err(NetError::Parse("ссылка не указывает на профиль SoundCloud".into())),
+        }
+    }
+
+    /// Users followed by `user_id` (public endpoint).
+    pub fn user_followings(&self, user_id: UserId, limit: u32) -> Result<Page<User>, NetError> {
+        let url = format!(
+            "{API_BASE}/users/{}/followings?limit={}&linked_partitioning=1",
+            user_id.0,
+            limit.clamp(1, 100)
+        );
+        let v = self.get_json(&url, false)?;
+        let items = v["collection"]
+            .as_array()
+            .map(|a| a.iter().map(parse_user).filter(|u| u.id.0 != 0).collect())
+            .unwrap_or_default();
+        Ok(Page { items, next: v["next_href"].as_str().map(str::to_string) })
+    }
+
+    /// Public trending charts (`kind=trending`, all-music genre).
+    pub fn chart_trending(&self, limit: u32) -> Result<Vec<Track>, NetError> {
+        let url = format!(
+            "{API_BASE}/charts?kind=trending&genre=soundcloud:genres:all-music&limit={}&linked_partitioning=1",
+            limit.clamp(1, 100)
+        );
+        let v = self.get_json(&url, false)?;
+        Ok(parse_chart_tracks(&v))
+    }
+
     pub fn user(&self, user_id: UserId) -> Result<User, NetError> {
         let v = self.get_json(&format!("{API_BASE}/users/{}", user_id.0), false)?;
         Ok(parse_user(&v))
@@ -764,9 +875,18 @@ fn parse_track_page(v: &Value) -> Page<Track> {
         .as_array()
         .map(|a| {
             a.iter()
-                .filter(|x| x["kind"].as_str().map(|k| k == "track").unwrap_or(true))
-                .map(parse_track)
-                .filter(|t| t.id.0 != 0)
+                .filter_map(|x| {
+                    // Likes / feed entries wrap the track: `{kind: "like", track: {...}}`.
+                    let t = if x.get("track").map(|t| t.is_object()).unwrap_or(false) {
+                        &x["track"]
+                    } else if x["kind"].as_str().map(|k| k == "track").unwrap_or(true) {
+                        x
+                    } else {
+                        return None;
+                    };
+                    let track = parse_track(t);
+                    (track.id.0 != 0).then_some(track)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -977,6 +1097,18 @@ mod tests {
         let page = parse_track_page(&page_json);
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.next.as_deref(), Some("https://api-v2.soundcloud.com/search/tracks?offset=1"));
+
+        let likes_json = json!({
+            "collection": [
+                {"kind": "like", "created_at": "2024-01-01T00:00:00Z", "track": {"id": 3, "title": "Liked", "duration": 500, "user": {"username": "u"}, "streamable": true, "policy": "ALLOW", "media": {"transcodings": []}}},
+                {"kind": "like", "track": null},
+                {"kind": "playlist", "id": 4, "title": "not a track"}
+            ]
+        });
+        let likes = parse_track_page(&likes_json);
+        assert_eq!(likes.items.len(), 1);
+        assert_eq!(likes.items[0].id, TrackId(3));
+        assert_eq!(likes.items[0].title, "Liked");
     }
 
     #[test]
@@ -985,6 +1117,37 @@ mod tests {
         assert_eq!(SoundCloudClient::with_client_id("https://a/b?x=1", "CID"), "https://a/b?x=1&client_id=CID");
         assert_eq!(SoundCloudClient::with_client_id("https://a/b", "CID"), "https://a/b?client_id=CID");
         assert_eq!(SoundCloudClient::with_client_id("https://a/b?client_id=OLD", "CID"), "https://a/b?client_id=OLD");
+    }
+
+    #[test]
+    fn profile_url_normalises_usernames_and_links() {
+        assert_eq!(profile_url("daftpunk").as_deref(), Some("https://soundcloud.com/daftpunk"));
+        assert_eq!(profile_url(" @lo-fi ").as_deref(), Some("https://soundcloud.com/lo-fi"));
+        assert_eq!(profile_url("soundcloud.com/artist").as_deref(), Some("https://soundcloud.com/artist"));
+        assert_eq!(
+            profile_url("https://soundcloud.com/artist?si=abc").as_deref(),
+            Some("https://soundcloud.com/artist?si=abc")
+        );
+        assert_eq!(profile_url("   "), None);
+        assert_eq!(profile_url("two words"), None);
+        assert_eq!(profile_url("soundcloud.com"), None);
+    }
+
+    #[test]
+    fn chart_and_following_parsers_handle_real_shapes() {
+        let chart = json!({
+            "collection": [
+                {"track": {"id": 11, "title": "Hit", "duration": 1000, "user": {"username": "a"}, "streamable": true, "policy": "ALLOW", "media": {"transcodings": []}}, "score": 99},
+                {"id": 12, "title": "Bare", "duration": 2000, "user": {"username": "b"}, "streamable": true, "policy": "ALLOW", "media": {"transcodings": []}},
+                {"track": {"id": 0, "title": "broken"}}
+            ]
+        });
+        let tracks = parse_chart_tracks(&chart);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].id, TrackId(11));
+        assert_eq!(tracks[0].title, "Hit");
+        assert_eq!(tracks[1].id, TrackId(12));
+        assert!(parse_chart_tracks(&json!({"collection": null})).is_empty());
     }
 
     #[test]

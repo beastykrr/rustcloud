@@ -39,7 +39,7 @@ function waveHeights(id: number): number[] {
   return out;
 }
 
-interface TrackRowProps {
+export interface TrackRowProps {
   track: Track;
   active: boolean;
   playing: boolean;
@@ -52,7 +52,7 @@ interface TrackRowProps {
   onPlayNext: (track: Track) => void;
 }
 
-const TrackRow = memo(function TrackRow({
+export const TrackRow = memo(function TrackRow({
   track,
   active,
   playing,

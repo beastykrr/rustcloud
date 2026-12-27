@@ -1,0 +1,302 @@
+//! Persisted application state stored in `<root>/settings.json`.
+//!
+//! Non-portable installs resolve to `%APPDATA%\RustCloud\settings.json`; portable installs
+//! (`portable.txt` next to the executable) resolve to `<exe_dir>\data\settings.json`.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+
+use rc_core::{AppPaths, HistoryEntry, Track, TrackId};
+use serde::{Deserialize, Serialize};
+
+pub const HISTORY_MAX: usize = 30;
+pub const LOCAL_LIKES_MAX: usize = 500;
+pub const DEFAULT_SEED: &str = "#FF5500";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeSettings {
+    #[serde(rename = "baseMode")]
+    pub base_mode: String,
+    #[serde(rename = "dynamicCover")]
+    pub dynamic_cover: bool,
+    #[serde(rename = "seedColor")]
+    pub seed_color: String,
+    #[serde(rename = "tintStrength")]
+    pub tint_strength: u8,
+    #[serde(rename = "customCssName")]
+    pub custom_css_name: String,
+}
+
+impl Default for ThemeSettings {
+    fn default() -> Self {
+        Self {
+            base_mode: "material-dark".into(),
+            dynamic_cover: true,
+            seed_color: DEFAULT_SEED.into(),
+            tint_strength: 45,
+            custom_css_name: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProfileRef {
+    pub username: String,
+    pub user_id: u64,
+    pub avatar_url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EqState {
+    pub enabled: bool,
+    pub gains: [f32; 10],
+}
+
+impl Default for EqState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            gains: [0.0; 10],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppStateDto {
+    pub profile: Option<ProfileRef>,
+    pub history: Vec<HistoryEntry>,
+    pub local_likes: Vec<Track>,
+    pub theme: ThemeSettings,
+    pub volume: f32,
+    pub eq: EqState,
+}
+
+impl Default for AppStateDto {
+    fn default() -> Self {
+        Self {
+            profile: None,
+            history: Vec::new(),
+            local_likes: Vec::new(),
+            theme: ThemeSettings::default(),
+            volume: 0.8,
+            eq: EqState::default(),
+        }
+    }
+}
+
+fn valid_hex_color(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if !trimmed.starts_with('#') {
+        return None;
+    }
+    let hex = &trimmed[1..];
+    if (hex.len() == 3 || hex.len() == 6) && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(format!("#{}", hex.to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+fn normalize_base_mode(mode: &str) -> String {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "amoled" => "amoled".into(),
+        "light" => "light".into(),
+        _ => "material-dark".into(),
+    }
+}
+
+impl AppStateDto {
+    /// Clamp lengths and numeric ranges, drop malformed entries and normalise theme enums.
+    pub fn sanitize(&mut self) {
+        let mut seen = HashSet::new();
+        self.history
+            .retain(|entry| entry.track.id.0 != 0 && seen.insert(entry.track.id));
+        self.history.truncate(HISTORY_MAX);
+
+        let mut seen_likes: HashSet<TrackId> = HashSet::new();
+        self.local_likes
+            .retain(|track| track.id.0 != 0 && seen_likes.insert(track.id));
+        self.local_likes.truncate(LOCAL_LIKES_MAX);
+
+        if !self.volume.is_finite() {
+            self.volume = 0.8;
+        }
+        self.volume = self.volume.clamp(0.0, 2.0);
+
+        self.theme.tint_strength = self.theme.tint_strength.min(100);
+        self.theme.base_mode = normalize_base_mode(&self.theme.base_mode);
+        self.theme.seed_color = valid_hex_color(&self.theme.seed_color).unwrap_or_else(|| DEFAULT_SEED.into());
+        let trimmed_css = self.theme.custom_css_name.trim().to_string();
+        self.theme.custom_css_name = if trimmed_css.to_ascii_lowercase().ends_with(".css") {
+            trimmed_css
+        } else {
+            String::new()
+        };
+
+        for gain in &mut self.eq.gains {
+            if !gain.is_finite() {
+                *gain = 0.0;
+            } else {
+                *gain = gain.clamp(-24.0, 24.0);
+            }
+        }
+    }
+}
+
+pub fn settings_path(paths: &AppPaths) -> PathBuf {
+    paths.root.join("settings.json")
+}
+
+/// Load `settings.json`, migrating the legacy `data/history.json` on first run.
+pub fn load_settings(paths: &AppPaths) -> AppStateDto {
+    let path = settings_path(paths);
+    if path.exists() {
+        if let Some(mut dto) = rc_core::load_json::<AppStateDto>(&path) {
+            dto.sanitize();
+            return dto;
+        }
+    }
+
+    let mut dto = AppStateDto::default();
+    let legacy = paths.data_dir.join("history.json");
+    if let Ok(bytes) = fs::read(&legacy) {
+        if let Ok(entries) = serde_json::from_slice::<Vec<HistoryEntry>>(&bytes) {
+            dto.history = entries;
+            dto.sanitize();
+            let _ = save_settings(paths, &dto);
+        }
+    }
+    dto
+}
+
+pub fn save_settings(paths: &AppPaths, state: &AppStateDto) -> Result<(), String> {
+    rc_core::save_json(&settings_path(paths), state)
+        .map_err(|e| format!("Не удалось сохранить настройки: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rc_core::TrackAccess;
+
+    fn track(id: u64) -> Track {
+        Track {
+            id: TrackId(id),
+            title: format!("Track {id}"),
+            artist: "artist".into(),
+            access: TrackAccess::Full,
+            streamable: true,
+            ..Track::default()
+        }
+    }
+
+    fn entry(id: u64, played_at: u64) -> HistoryEntry {
+        HistoryEntry {
+            track: track(id),
+            played_at_unix: played_at,
+            position_ms: 0,
+        }
+    }
+
+    #[test]
+    fn sanitize_clamps_and_dedupes() {
+        let mut state = AppStateDto {
+            profile: Some(ProfileRef {
+                username: "lo".into(),
+                user_id: 42,
+                avatar_url: None,
+            }),
+            history: (0..60).map(|i| entry(i % 45, i as u64)).collect(),
+            local_likes: vec![track(1), track(1), track(2)],
+            theme: ThemeSettings {
+                base_mode: "weird".into(),
+                dynamic_cover: true,
+                seed_color: "ff5500".into(),
+                tint_strength: 200,
+                custom_css_name: "  custom.css ".into(),
+            },
+            volume: 9.0,
+            eq: EqState {
+                enabled: true,
+                gains: [99.0; 10],
+            },
+        };
+        state.sanitize();
+        assert_eq!(state.history.len(), HISTORY_MAX);
+        assert_eq!(state.history[0].track.id, TrackId(1));
+        assert_eq!(state.local_likes.len(), 2);
+        assert_eq!(state.theme.base_mode, "material-dark");
+        assert_eq!(state.theme.seed_color, "#FF5500");
+        assert_eq!(state.theme.tint_strength, 100);
+        assert_eq!(state.theme.custom_css_name, "custom.css");
+        assert_eq!(state.volume, 2.0);
+        assert!(state.eq.gains.iter().all(|g| *g == 24.0));
+    }
+
+    #[test]
+    fn save_and_load_roundtrip_with_legacy_migration() {
+        let dir = std::env::temp_dir().join(format!("rc-tauri-state-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = AppPaths {
+            root: dir.clone(),
+            config_dir: dir.join("config"),
+            data_dir: dir.join("data"),
+            cache_dir: dir.join("cache"),
+            themes_dir: dir.join("data").join("themes"),
+            plugins_dir: dir.join("data").join("plugins"),
+            lyrics_dir: dir.join("data").join("lyrics"),
+            logs_dir: dir.join("data").join("logs"),
+            portable: false,
+        };
+        paths.ensure().unwrap();
+
+        // First run: migrate legacy history file.
+        fs::write(paths.data_dir.join("history.json"), serde_json::to_vec(&vec![entry(7, 100), entry(8, 90)]).unwrap()).unwrap();
+        let loaded = load_settings(&paths);
+        assert_eq!(loaded.history.len(), 2);
+        assert_eq!(loaded.history[0].track.id, TrackId(7));
+        assert!(settings_path(&paths).exists());
+
+        let mut state = loaded.clone();
+        state.profile = Some(ProfileRef {
+            username: "lo".into(),
+            user_id: 5,
+            avatar_url: None,
+        });
+        state.local_likes.push(track(11));
+        state.theme = ThemeSettings {
+            base_mode: "amoled".into(),
+            dynamic_cover: false,
+            seed_color: "#a855f7".into(),
+            tint_strength: 12,
+            custom_css_name: String::new(),
+        };
+        state.volume = 0.35;
+        state.eq = EqState {
+            enabled: true,
+            gains: [1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
+        state.sanitize();
+        save_settings(&paths, &state).unwrap();
+        let reloaded = load_settings(&paths);
+        assert_eq!(reloaded, state);
+        assert_eq!(reloaded.theme.seed_color, "#A855F7");
+        assert_eq!(reloaded.theme.base_mode, "amoled");
+        assert_eq!(reloaded.profile.unwrap().username, "lo");
+
+        // Written JSON uses the camelCase theme keys the frontend expects.
+        let raw: serde_json::Value = serde_json::from_slice(&fs::read(settings_path(&paths)).unwrap()).unwrap();
+        assert_eq!(raw["theme"]["baseMode"], "amoled");
+        assert_eq!(raw["theme"]["seedColor"], "#A855F7");
+        assert_eq!(raw["theme"]["tintStrength"], 12);
+        assert_eq!(raw["theme"]["customCssName"], "");
+        assert_eq!(raw["theme"]["dynamicCover"], false);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

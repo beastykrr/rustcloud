@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use parking_lot::Mutex;
 use rc_audio::{SharedAudio, SpectrumAnalyzer};
 use rc_cache::Cache;
-use rc_core::{AppPaths, HistoryEntry, Track, TrackAccess};
+use rc_core::{AppPaths, Track, TrackAccess};
 use rc_net::SoundCloudClient;
 use rc_player::{
     Command, Player, PlayerConfig, RepeatMode, SoundCloudStreamSource, StreamSource,
@@ -16,10 +16,15 @@ use rc_player::{
 use serde::Serialize;
 use tauri::State;
 
+mod color;
+mod library;
+mod state;
+
+use state::{load_settings, save_settings, AppStateDto, HISTORY_MAX, LOCAL_LIKES_MAX};
+
 const CACHE_BUDGET_BYTES: u64 = 2u64 << 30;
 const FFT_SIZE: usize = 2048;
 const VIS_BANDS: usize = 32;
-const HISTORY_LIMIT: usize = 100;
 const EXAMPLE_THEME: &str = r#"/* Example custom RustCloud theme.
    Copy this file, rename it and drop it into the themes folder,
    then pick it on the "Themes" tab. Every variable below can be
@@ -39,7 +44,7 @@ const EXAMPLE_THEME: &str = r#"/* Example custom RustCloud theme.
 }
 
 /* Optional: round the artwork a little more, or tint the top bar. */
-.top-bar {
+.title-bar {
   letter-spacing: 0.01em;
 }
 "#;
@@ -56,7 +61,9 @@ struct AppState {
     player: Mutex<Player>,
     spectrum: Mutex<SpectrumState>,
     queue_tracks: Mutex<Vec<Track>>,
-    history: Mutex<Vec<HistoryEntry>>,
+    settings: Mutex<AppStateDto>,
+    color_cache: Mutex<std::collections::HashMap<String, [u8; 3]>>,
+    discover: Mutex<Option<Vec<Track>>>,
 }
 
 #[derive(Serialize)]
@@ -101,24 +108,6 @@ fn ensure_example_theme(dir: &Path) {
     }
 }
 
-fn history_path(paths: &AppPaths) -> PathBuf {
-    paths.data_dir.join("history.json")
-}
-
-fn load_history(paths: &AppPaths) -> Vec<HistoryEntry> {
-    fs::read(history_path(paths))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Vec<HistoryEntry>>(&bytes).ok())
-        .unwrap_or_default()
-}
-
-fn save_history(paths: &AppPaths, entries: &[HistoryEntry]) {
-    if let Ok(bytes) = serde_json::to_vec(entries) {
-        let _ = fs::create_dir_all(&paths.data_dir);
-        let _ = fs::write(history_path(paths), bytes);
-    }
-}
-
 fn record_started(state: &AppState, index: usize) {
     let track = match state.queue_tracks.lock().get(index) {
         Some(t) => t.clone(),
@@ -128,18 +117,22 @@ fn record_started(state: &AppState, index: usize) {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let mut history = state.history.lock();
-    history.retain(|entry| entry.track.id != track.id);
-    history.insert(
-        0,
-        HistoryEntry {
-            track,
-            played_at_unix: now,
-            position_ms: 0,
-        },
-    );
-    history.truncate(HISTORY_LIMIT);
-    save_history(&state.paths, &history);
+    let snapshot = {
+        let mut settings = state.settings.lock();
+        let history = &mut settings.history;
+        history.retain(|entry| entry.track.id != track.id);
+        history.insert(
+            0,
+            rc_core::HistoryEntry {
+                track,
+                played_at_unix: now,
+                position_ms: 0,
+            },
+        );
+        history.truncate(HISTORY_MAX);
+        settings.clone()
+    };
+    let _ = save_settings(&state.paths, &snapshot);
 }
 
 fn capture_spectrum(audio: &SharedAudio, spectrum: &Mutex<SpectrumState>) -> Vec<f32> {
@@ -318,7 +311,9 @@ fn player_seek(state: State<'_, AppState>, ms: u64) -> Result<(), String> {
 
 #[tauri::command]
 fn player_set_volume(state: State<'_, AppState>, v: f32) -> Result<(), String> {
-    state.player.lock().handle().set_volume(v.clamp(0.0, 2.0));
+    let clamped = v.clamp(0.0, 2.0);
+    state.player.lock().handle().set_volume(clamped);
+    state.settings.lock().volume = clamped;
     Ok(())
 }
 
@@ -375,6 +370,7 @@ fn queue_clear(state: State<'_, AppState>) -> Result<(), String> {
 #[tauri::command]
 fn eq_set_enabled(state: State<'_, AppState>, on: bool) -> Result<(), String> {
     state.player.lock().handle().set_eq_enabled(on);
+    state.settings.lock().eq.enabled = on;
     Ok(())
 }
 
@@ -383,11 +379,9 @@ fn eq_set_band(state: State<'_, AppState>, index: usize, gain: f32) -> Result<()
     if index >= 10 {
         return Err("Неверный индекс полосы эквалайзера".into());
     }
-    state
-        .player
-        .lock()
-        .handle()
-        .set_eq_band(index, gain.clamp(-24.0, 24.0));
+    let clamped = gain.clamp(-24.0, 24.0);
+    state.player.lock().handle().set_eq_band(index, clamped);
+    state.settings.lock().eq.gains[index] = clamped;
     Ok(())
 }
 
@@ -397,8 +391,8 @@ fn eq_apply_preset(state: State<'_, AppState>, key: String) -> Result<(), String
     let found = rc_core::EQ_PRESETS
         .iter()
         .find(|(_, preset_key, _)| *preset_key == normalized)
-        .map(|(_, preset_key, _)| *preset_key);
-    let Some(preset_key) = found else {
+        .map(|(_, preset_key, gains)| (*preset_key, *gains));
+    let Some((preset_key, gains)) = found else {
         return Err(format!("Неизвестный пресет эквалайзера: {key}"));
     };
     state
@@ -406,6 +400,7 @@ fn eq_apply_preset(state: State<'_, AppState>, key: String) -> Result<(), String
         .lock()
         .handle()
         .set_eq_preset(preset_key.to_string());
+    state.settings.lock().eq.gains = gains;
     Ok(())
 }
 
@@ -416,6 +411,7 @@ fn eq_reset(state: State<'_, AppState>) -> Result<(), String> {
         .lock()
         .handle()
         .send(Command::SetEqGains([0.0; 10]));
+    state.settings.lock().eq.gains = [0.0; 10];
     Ok(())
 }
 
@@ -502,15 +498,67 @@ fn open_themes_folder(state: State<'_, AppState>) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn list_history(state: State<'_, AppState>) -> Result<Vec<HistoryEntry>, String> {
-    Ok(state.history.lock().clone())
+fn list_history(state: State<'_, AppState>) -> Result<Vec<rc_core::HistoryEntry>, String> {
+    Ok(state.settings.lock().history.clone())
 }
 
 #[tauri::command]
 fn clear_history(state: State<'_, AppState>) -> Result<(), String> {
-    state.history.lock().clear();
-    save_history(&state.paths, &[]);
-    Ok(())
+    let snapshot = {
+        let mut settings = state.settings.lock();
+        settings.history.clear();
+        settings.clone()
+    };
+    save_settings(&state.paths, &snapshot)
+}
+
+#[tauri::command]
+fn load_app_state(state: State<'_, AppState>) -> Result<AppStateDto, String> {
+    Ok(state.settings.lock().clone())
+}
+
+#[tauri::command]
+fn save_app_state(state: State<'_, AppState>, data: AppStateDto) -> Result<(), String> {
+    let mut incoming = data;
+    incoming.sanitize();
+    let snapshot = {
+        let mut settings = state.settings.lock();
+        // Theme, volume and EQ are owned by the UI; history and local likes are updated by
+        // backend commands between debounced saves, so we keep the live copies for those.
+        settings.theme = incoming.theme;
+        settings.volume = incoming.volume;
+        settings.eq = incoming.eq;
+        if incoming.profile.is_some() {
+            settings.profile = incoming.profile;
+        }
+        settings.clone()
+    };
+    save_settings(&state.paths, &snapshot)
+}
+
+#[tauri::command]
+fn toggle_local_like(state: State<'_, AppState>, track: Track) -> Result<bool, String> {
+    if track.id.0 == 0 {
+        return Err("Некорректный трек".into());
+    }
+    let (liked, snapshot) = {
+        let mut settings = state.settings.lock();
+        let liked = if let Some(pos) = settings.local_likes.iter().position(|t| t.id == track.id) {
+            settings.local_likes.remove(pos);
+            false
+        } else {
+            let mut saved = track;
+            if let Some(hd) = saved.artwork_hd() {
+                saved.artwork_url = Some(hd);
+            }
+            settings.local_likes.insert(0, saved);
+            settings.local_likes.truncate(LOCAL_LIKES_MAX);
+            true
+        };
+        (liked, settings.clone())
+    };
+    save_settings(&state.paths, &snapshot)?;
+    Ok(liked)
 }
 
 fn main() {
@@ -519,12 +567,12 @@ fn main() {
     let themes_dir = themes_dir_for(&paths);
     ensure_example_theme(&themes_dir);
 
-    let history = load_history(&paths);
+    let settings = load_settings(&paths);
     let client = Arc::new(SoundCloudClient::new(Some(&paths.cache_dir)));
     let cache = Cache::open(&paths.cache_dir, CACHE_BUDGET_BYTES).ok();
 
     let config = PlayerConfig {
-        volume: 0.8,
+        volume: settings.volume.clamp(0.0, 2.0),
         ..PlayerConfig::default()
     };
     let player = Player::start(config.clone()).or_else(|_| {
@@ -540,6 +588,11 @@ fn main() {
             std::process::exit(1);
         }
     };
+    {
+        let handle = player.handle();
+        handle.set_eq_enabled(settings.eq.enabled);
+        handle.send(Command::SetEqGains(settings.eq.gains));
+    }
     let rate = player.audio().sample_rate();
     let spectrum = SpectrumState {
         analyzer: SpectrumAnalyzer::new(FFT_SIZE, VIS_BANDS, rate),
@@ -553,7 +606,9 @@ fn main() {
         player: Mutex::new(player),
         spectrum: Mutex::new(spectrum),
         queue_tracks: Mutex::new(Vec::new()),
-        history: Mutex::new(history),
+        settings: Mutex::new(settings),
+        color_cache: Mutex::new(std::collections::HashMap::new()),
+        discover: Mutex::new(None),
     };
 
     tauri::Builder::default()
@@ -584,7 +639,15 @@ fn main() {
             themes_folder_path,
             open_themes_folder,
             list_history,
-            clear_history
+            clear_history,
+            library::connect_profile,
+            library::get_profile_library,
+            library::get_playlist_tracks,
+            library::get_discover_tracks,
+            library::extract_artwork_color,
+            load_app_state,
+            save_app_state,
+            toggle_local_like
         ])
         .run(tauri::generate_context!())
         .expect("error while running RustCloud");

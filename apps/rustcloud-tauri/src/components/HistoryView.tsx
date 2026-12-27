@@ -4,6 +4,7 @@ import { Artwork } from './Artwork';
 import { MusicNoteIcon, NextIcon, PauseIcon, PlayCountIcon, PlayIcon, PlusIcon } from './Icons';
 
 interface HistoryViewProps {
+  embedded?: boolean;
   entries: HistoryEntry[];
   activeTrackId: number | null;
   playing: boolean;
@@ -15,6 +16,7 @@ interface HistoryViewProps {
 }
 
 export function HistoryView({
+  embedded = false,
   entries,
   activeTrackId,
   playing,
@@ -25,16 +27,19 @@ export function HistoryView({
   onClear,
 }: HistoryViewProps) {
   return (
-    <div className="view">
+    <div className={embedded ? 'history-embedded' : 'view'}>
       <div className="history-head">
-        <div>
-          <h1 className="view-title">История прослушиваний</h1>
-          <p className="view-sub" style={{ marginBottom: 0 }}>
-            Последние треки, которые запускались в RustCloud.
-          </p>
-        </div>
+        {!embedded && (
+          <div>
+            <h1 className="view-title">История прослушиваний</h1>
+            <p className="view-sub" style={{ marginBottom: 0 }}>
+              Последние треки, которые запускались в RustCloud.
+            </p>
+          </div>
+        )}
+        {embedded && <div className="block-title">История прослушиваний</div>}
         {entries.length > 0 && (
-          <button type="button" className="btn" onClick={onClear}>
+          <button type="button" className="btn history-clear-btn" onClick={onClear}>
             Очистить историю
           </button>
         )}

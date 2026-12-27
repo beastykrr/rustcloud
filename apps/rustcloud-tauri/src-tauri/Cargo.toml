@@ -17,6 +17,7 @@ rc-net = { workspace = true }
 rc-cache = { workspace = true }
 rc-audio = { workspace = true }
 rc-player = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 [features]
 # Production builds must serve the embedded frontend from `dist/` instead of

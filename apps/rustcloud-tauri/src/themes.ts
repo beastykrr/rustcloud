@@ -1,37 +1,3 @@
-export interface BuiltinTheme {
-  key: string;
-  name: string;
-  description: string;
-  swatches: string[];
-}
-
-export const BUILTIN_THEMES: BuiltinTheme[] = [
-  {
-    key: 'dark',
-    name: 'SoundCloud Dark',
-    description: 'Классическая тёмная палитра SoundCloud с фирменным оранжевым акцентом.',
-    swatches: ['#111111', '#181818', '#FF5500', '#F2F2F2'],
-  },
-  {
-    key: 'amoled',
-    name: 'AMOLED Pure Black',
-    description: 'Абсолютно чёрный фон и приглушённые поверхности для OLED-экранов.',
-    swatches: ['#000000', '#0B0B0B', '#FF5500', '#FFFFFF'],
-  },
-  {
-    key: 'midnight',
-    name: 'Midnight Purple (BetterSC)',
-    description: 'Глубокий фиолетовый акцент и ночные сине-фиолетовые поверхности в духе BetterSoundCloud.',
-    swatches: ['#0E0B1A', '#16112B', '#9B6BFF', '#F1EEFF'],
-  },
-  {
-    key: 'light',
-    name: 'SoundCloud Light',
-    description: 'Светлое оформление с тёмным текстом и тем же оранжевым акцентом.',
-    swatches: ['#F5F5F7', '#FFFFFF', '#FF5500', '#1A1A1A'],
-  },
-];
-
 export interface EqPreset {
   key: string;
   label: string;

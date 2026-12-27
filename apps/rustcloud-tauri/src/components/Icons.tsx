@@ -263,3 +263,86 @@ export function MusicNoteIcon(props: IconProps) {
     </svg>
   );
 }
+
+export function BackIcon(props: IconProps) {
+  return (
+    <svg {...base(props.size ?? 16, props.className, props.style)}>
+      <path d="M14.5 5.5L8 12l6.5 6.5" />
+    </svg>
+  );
+}
+
+export function ForwardIcon(props: IconProps) {
+  return (
+    <svg {...base(props.size ?? 16, props.className, props.style)}>
+      <path d="M9.5 5.5L16 12l-6.5 6.5" />
+    </svg>
+  );
+}
+
+export function FullscreenIcon(props: IconProps) {
+  return (
+    <svg {...base(props.size ?? 15, props.className, props.style)}>
+      <path d="M4.5 9V4.5H9M19.5 9V4.5H15M4.5 15v4.5H9M19.5 15v4.5H15" />
+    </svg>
+  );
+}
+
+export function GearIcon(props: IconProps) {
+  return (
+    <svg {...base(props.size ?? 16, props.className, props.style)}>
+      <circle cx="12" cy="12" r="3.1" />
+      <path d="M12 2.8v2.4M12 18.8v2.4M4.9 4.9l1.7 1.7M17.4 17.4l1.7 1.7M2.8 12h2.4M18.8 12h2.4M4.9 19.1l1.7-1.7M17.4 6.6l1.7-1.7" />
+    </svg>
+  );
+}
+
+export function MinimizeIcon(props: IconProps) {
+  return (
+    <svg {...base(props.size ?? 14, props.className, props.style)} strokeWidth={1.6}>
+      <path d="M5 12h14" />
+    </svg>
+  );
+}
+
+export function MaximizeIcon(props: IconProps) {
+  return (
+    <svg {...base(props.size ?? 13, props.className, props.style)} strokeWidth={1.6}>
+      <rect x="5" y="5" width="14" height="14" rx="1" />
+    </svg>
+  );
+}
+
+export function RestoreIcon(props: IconProps) {
+  return (
+    <svg {...base(props.size ?? 13, props.className, props.style)} strokeWidth={1.6}>
+      <rect x="4.5" y="7.5" width="12" height="12" rx="1" />
+      <path d="M8 7.5V5.5a1 1 0 011-1h9.5a1 1 0 011 1V15a1 1 0 01-1 1h-2" />
+    </svg>
+  );
+}
+
+export function HeartIcon({ filled = false, ...props }: IconProps & { filled?: boolean }) {
+  return (
+    <svg {...base(props.size ?? 17, props.className, props.style)} fill={filled ? 'currentColor' : 'none'}>
+      <path d="M12 20.2s-7.2-4.4-7.2-9.9A4.1 4.1 0 0112 7.6a4.1 4.1 0 017.2 2.7c0 5.5-7.2 9.9-7.2 9.9z" />
+    </svg>
+  );
+}
+
+export function BarsIcon(props: IconProps) {
+  return (
+    <svg {...base(props.size ?? 14, props.className, props.style)}>
+      <path d="M5 18v-6M9.5 18V6M14 18v-9M18.5 18v-4" />
+    </svg>
+  );
+}
+
+export function UserIcon(props: IconProps) {
+  return (
+    <svg {...base(props.size ?? 16, props.className, props.style)}>
+      <circle cx="12" cy="8.2" r="3.4" />
+      <path d="M5 19.5c.9-3.4 3.6-5.2 7-5.2s6.1 1.8 7 5.2" />
+    </svg>
+  );
+}

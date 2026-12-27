@@ -23,6 +23,63 @@ export interface Track {
   explicit: boolean;
 }
 
+export interface Playlist {
+  id: number;
+  title: string;
+  artist: string;
+  artwork_url: string | null;
+  track_count: number;
+  duration_ms: number;
+  permalink_url: string;
+  is_album: boolean;
+  tracks: Track[];
+}
+
+export interface ProfileInfo {
+  id: number;
+  username: string;
+  avatar_url: string | null;
+  followers_count: number | null;
+  track_count: number | null;
+}
+
+export interface ProfileLibrary {
+  likes: Track[];
+  playlists: Playlist[];
+  followings: ProfileInfo[];
+  errors: string[];
+}
+
+export interface PersistedProfile {
+  username: string;
+  user_id: number;
+  avatar_url?: string | null;
+}
+
+export type BaseMode = 'material-dark' | 'amoled' | 'light';
+
+export interface ThemeSettings {
+  baseMode: BaseMode;
+  dynamicCover: boolean;
+  seedColor: string;
+  tintStrength: number;
+  customCssName: string;
+}
+
+export interface EqState {
+  enabled: boolean;
+  gains: number[];
+}
+
+export interface AppState {
+  profile: PersistedProfile | null;
+  history: HistoryEntry[];
+  local_likes: Track[];
+  theme: ThemeSettings;
+  volume: number;
+  eq: EqState;
+}
+
 export interface HistoryEntry {
   track: Track;
   played_at_unix: number;
@@ -48,7 +105,16 @@ export interface Snapshot {
   errors: string[];
 }
 
-export type Tab = 'search' | 'history' | 'themes';
+export type NavTab = 'home' | 'library' | 'themes';
+
+export type LibrarySub = 'overview' | 'likes' | 'playlists' | 'following' | 'history';
+
+export type AppView =
+  | { name: 'home' }
+  | { name: 'library' }
+  | { name: 'themes' }
+  | { name: 'search'; query: string }
+  | { name: 'playlist'; id: number };
 
 export interface ToastItem {
   id: number;

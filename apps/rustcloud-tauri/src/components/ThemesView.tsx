@@ -1,9 +1,17 @@
-import { BUILTIN_THEMES } from '../themes';
+import type { BaseMode, ThemeSettings } from '../types';
+import {
+  ACCENT_SWATCHES,
+  hexToColorInput,
+  normalizeHexColor,
+  parseHex,
+  pickOnAccent,
+} from '../themeEngine';
 import { CheckIcon, FolderIcon, RefreshIcon } from './Icons';
 
 interface ThemesViewProps {
-  themeKey: string;
-  onSelectTheme: (key: string) => void;
+  theme: ThemeSettings;
+  extractedColor: string | null;
+  onThemeChange: (patch: Partial<ThemeSettings>) => void;
   cssFiles: string[];
   customCssName: string;
   cssApplied: string;
@@ -15,9 +23,16 @@ interface ThemesViewProps {
   onRefreshThemes: () => void;
 }
 
+const BASE_MODES: { key: BaseMode; label: string }[] = [
+  { key: 'material-dark', label: 'Material Dark' },
+  { key: 'amoled', label: 'AMOLED Pure Black' },
+  { key: 'light', label: 'Light' },
+];
+
 export function ThemesView({
-  themeKey,
-  onSelectTheme,
+  theme,
+  extractedColor,
+  onThemeChange,
   cssFiles,
   customCssName,
   cssApplied,
@@ -28,44 +43,129 @@ export function ThemesView({
   onReloadCss,
   onRefreshThemes,
 }: ThemesViewProps) {
+  const currentSeed = normalizeHexColor(theme.seedColor);
+  const extractedLabel = extractedColor ? extractedColor.toUpperCase() : null;
+
   return (
-    <div className="view">
-      <h1 className="view-title">Темы оформления</h1>
+    <div className="view themes-view">
+      <h1 className="view-title">Темы и оформление</h1>
       <p className="view-sub">
-        Встроенные палитры и пользовательские CSS-файлы применяются сразу, без перезапуска приложения.
+        Material You подстраивает палитру под обложку играющего трека, а пользовательский CSS позволяет переопределить
+        любые переменные.
       </p>
 
-      <div className="section-heading">
-        <span>Встроенные темы</span>
-      </div>
-      <div className="themes-grid">
-        {BUILTIN_THEMES.map((theme) => {
-          const active = theme.key === themeKey;
-          return (
-            <button
-              key={theme.key}
-              type="button"
-              className={`theme-card${active ? ' active' : ''}`}
-              onClick={() => onSelectTheme(theme.key)}
-            >
-              <div className="theme-card-top">
-                <span className="theme-name">{theme.name}</span>
-                {active && (
-                  <span className="theme-check" title="Активная тема">
-                    <CheckIcon size={16} />
-                  </span>
-                )}
-              </div>
-              <div className="theme-swatches">
-                {theme.swatches.map((color) => (
-                  <span key={color} className="swatch" style={{ background: color }} />
-                ))}
-              </div>
-              <span className="theme-desc">{theme.description}</span>
-            </button>
-          );
-        })}
-      </div>
+      <section className="theme-block" aria-label="Material You — динамические цвета">
+        <div className="theme-block-head">
+          <div className="block-title">Material You · Динамические цвета</div>
+          <div className="extracted-color" title="Цвет, извлечённый из обложки текущего трека">
+            <span
+              className={`extracted-swatch${extractedColor ? '' : ' empty'}`}
+              style={extractedColor ? { background: extractedColor } : undefined}
+            />
+            <span>
+              {extractedLabel
+                ? `Текущий цвет обложки: ${extractedLabel}`
+                : 'Цвет обложки появится при воспроизведении трека'}
+            </span>
+          </div>
+        </div>
+
+        <div className="theme-row">
+          <button
+            type="button"
+            className={`switch${theme.dynamicCover ? ' on' : ''}`}
+            role="switch"
+            aria-checked={theme.dynamicCover}
+            aria-label="Адаптировать цвета под обложку трека (Material You)"
+            onClick={() => onThemeChange({ dynamicCover: !theme.dynamicCover })}
+          />
+          <div className="theme-row-text">
+            <div className="theme-row-label">Адаптировать цвета под обложку трека (Material You)</div>
+            <div className="theme-row-desc">
+              При смене трека RustCloud извлечёт выразительный цвет обложки и плавно перестроит палитру.
+            </div>
+          </div>
+        </div>
+
+        <div className="theme-field">
+          <div className="theme-field-label">Базовая тема</div>
+          <div className="mode-segment" role="group" aria-label="Базовая тема">
+            {BASE_MODES.map((mode) => (
+              <button
+                key={mode.key}
+                type="button"
+                className={`mode-btn${theme.baseMode === mode.key ? ' active' : ''}`}
+                aria-pressed={theme.baseMode === mode.key}
+                onClick={() => onThemeChange({ baseMode: mode.key })}
+              >
+                {mode.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="theme-field">
+          <div className="theme-field-label">Акцентный цвет</div>
+          <div className="swatch-row">
+            {ACCENT_SWATCHES.map((swatch) => {
+              const active = currentSeed === swatch.hex.toUpperCase();
+              const rgb = parseHex(swatch.hex);
+              const checkColor = rgb ? pickOnAccent(rgb) : '#FFFFFF';
+              return (
+                <button
+                  key={swatch.hex}
+                  type="button"
+                  className={`accent-swatch${active ? ' active' : ''}`}
+                  style={{ background: swatch.hex }}
+                  title={`${swatch.name} · ${swatch.hex}`}
+                  aria-label={`${swatch.name} ${swatch.hex}`}
+                  aria-pressed={active}
+                  onClick={() => onThemeChange({ seedColor: swatch.hex.toUpperCase() })}
+                >
+                  {active && (
+                    <span className="swatch-check" style={{ color: checkColor }}>
+                      <CheckIcon size={15} />
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+            <label className="custom-color" title="Свой цвет (HEX)">
+              <input
+                type="color"
+                value={hexToColorInput(currentSeed)}
+                aria-label="Свой акцентный цвет"
+                onChange={(event) => onThemeChange({ seedColor: normalizeHexColor(event.target.value) })}
+              />
+              <span className="custom-color-label">{currentSeed}</span>
+            </label>
+          </div>
+        </div>
+
+        <div className="theme-field">
+          <div className="tint-head">
+            <span className="theme-field-label">Насыщенность оттенка поверхностей</span>
+            <span className="tint-value">{theme.tintStrength}%</span>
+          </div>
+          <div className="tint-row">
+            <input
+              type="range"
+              className="sc-range tint-range"
+              min={0}
+              max={100}
+              step={1}
+              value={theme.tintStrength}
+              style={{ ['--fill' as string]: `${theme.tintStrength}%` }}
+              aria-label="Насыщенность оттенка поверхностей"
+              onChange={(event) => onThemeChange({ tintStrength: Number(event.target.value) })}
+            />
+          </div>
+          <div className="tint-scale">
+            <span>0% — строго нейтральный фон</span>
+            <span>40–100% — мягкий оттенок</span>
+          </div>
+        </div>
+      </section>
 
       <div className="section-heading">
         <span>Пользовательский CSS</span>

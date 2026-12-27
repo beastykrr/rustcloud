@@ -4612,6 +4612,7 @@ dependencies = [
 name = "rustcloud-tauri"
 version = "0.1.0"
 dependencies = [
+ "image",
  "parking_lot 0.13.0",
  "rc-audio",
  "rc-cache",
