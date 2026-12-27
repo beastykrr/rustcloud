@@ -1,0 +1,591 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
+use rc_audio::{SharedAudio, SpectrumAnalyzer};
+use rc_cache::Cache;
+use rc_core::{AppPaths, HistoryEntry, Track, TrackAccess};
+use rc_net::SoundCloudClient;
+use rc_player::{
+    Command, Player, PlayerConfig, RepeatMode, SoundCloudStreamSource, StreamSource,
+};
+use serde::Serialize;
+use tauri::State;
+
+const CACHE_BUDGET_BYTES: u64 = 2u64 << 30;
+const FFT_SIZE: usize = 2048;
+const VIS_BANDS: usize = 32;
+const HISTORY_LIMIT: usize = 100;
+const EXAMPLE_THEME: &str = r#"/* Example custom RustCloud theme.
+   Copy this file, rename it and drop it into the themes folder,
+   then pick it on the "Themes" tab. Every variable below can be
+   overridden; values not set here fall back to the active preset. */
+
+:root {
+  --sc-bg: #0e1014;
+  --sc-surface: #161a22;
+  --sc-surface-hover: #1e2430;
+  --sc-topbar: #12151c;
+  --sc-border: #232936;
+  --sc-accent: #ff6a2b;
+  --sc-accent-hover: #ff8b52;
+  --sc-text: #eef2f8;
+  --sc-text-muted: #8d98ab;
+  --sc-text-dim: #5c6678;
+}
+
+/* Optional: round the artwork a little more, or tint the top bar. */
+.top-bar {
+  letter-spacing: 0.01em;
+}
+"#;
+
+struct SpectrumState {
+    analyzer: SpectrumAnalyzer,
+    buf: Vec<f32>,
+}
+
+struct AppState {
+    client: Arc<SoundCloudClient>,
+    cache: Option<Cache>,
+    paths: AppPaths,
+    player: Mutex<Player>,
+    spectrum: Mutex<SpectrumState>,
+    queue_tracks: Mutex<Vec<Track>>,
+    history: Mutex<Vec<HistoryEntry>>,
+}
+
+#[derive(Serialize)]
+struct SnapshotDto {
+    position_ms: u64,
+    duration_ms: u64,
+    playing: bool,
+    phase: String,
+    current: Option<usize>,
+    queue: Vec<String>,
+    queue_tracks: Vec<Track>,
+    error: Option<String>,
+    volume: f32,
+    shuffle: bool,
+    repeat: String,
+    eq_gains: [f32; 10],
+    eq_enabled: bool,
+    device: Option<String>,
+    spectrum: Vec<f32>,
+    errors: Vec<String>,
+}
+
+fn themes_dir_for(paths: &AppPaths) -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    if exe_dir.join("portable.txt").exists() {
+        exe_dir.join("themes")
+    } else if let Some(appdata) = std::env::var_os("APPDATA") {
+        PathBuf::from(appdata).join("rustcloud").join("themes")
+    } else {
+        paths.themes_dir.clone()
+    }
+}
+
+fn ensure_example_theme(dir: &Path) {
+    let _ = fs::create_dir_all(dir);
+    let path = dir.join("example-custom.css");
+    if !path.exists() {
+        let _ = fs::write(path, EXAMPLE_THEME);
+    }
+}
+
+fn history_path(paths: &AppPaths) -> PathBuf {
+    paths.data_dir.join("history.json")
+}
+
+fn load_history(paths: &AppPaths) -> Vec<HistoryEntry> {
+    fs::read(history_path(paths))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<HistoryEntry>>(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_history(paths: &AppPaths, entries: &[HistoryEntry]) {
+    if let Ok(bytes) = serde_json::to_vec(entries) {
+        let _ = fs::create_dir_all(&paths.data_dir);
+        let _ = fs::write(history_path(paths), bytes);
+    }
+}
+
+fn record_started(state: &AppState, index: usize) {
+    let track = match state.queue_tracks.lock().get(index) {
+        Some(t) => t.clone(),
+        None => return,
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut history = state.history.lock();
+    history.retain(|entry| entry.track.id != track.id);
+    history.insert(
+        0,
+        HistoryEntry {
+            track,
+            played_at_unix: now,
+            position_ms: 0,
+        },
+    );
+    history.truncate(HISTORY_LIMIT);
+    save_history(&state.paths, &history);
+}
+
+fn capture_spectrum(audio: &SharedAudio, spectrum: &Mutex<SpectrumState>) -> Vec<f32> {
+    let rate = audio.sample_rate();
+    let mut guard = spectrum.lock();
+    if guard.analyzer.sample_rate() != rate {
+        guard.analyzer.set_sample_rate(rate);
+    }
+    guard.buf.clear();
+    audio.tap.drain(&mut guard.buf);
+    let SpectrumState { analyzer, buf } = &mut *guard;
+    if buf.is_empty() {
+        analyzer.decay();
+    } else {
+        analyzer.push(buf);
+    }
+    analyzer.levels().to_vec()
+}
+
+fn make_source(state: &AppState, track: &Track) -> Result<Arc<dyn StreamSource>, String> {
+    if !track.streamable {
+        return Err(format!("«{}» недоступен для воспроизведения", track.title));
+    }
+    match track.access {
+        TrackAccess::Unavailable => {
+            return Err(format!("«{}» недоступен или удалён", track.title));
+        }
+        TrackAccess::DrmProtected => {
+            return Err(format!(
+                "«{}» защищён DRM (SoundCloud Go+) и не может быть воспроизведён",
+                track.title
+            ));
+        }
+        TrackAccess::Full | TrackAccess::PreviewOnly => {}
+    }
+    let source = SoundCloudStreamSource::new(track, state.client.clone(), state.cache.clone());
+    Ok(Arc::new(source) as Arc<dyn StreamSource>)
+}
+
+fn snapshot_inner(state: &AppState) -> SnapshotDto {
+    let (snap, errors, started) = {
+        let player = state.player.lock();
+        let handle = player.handle();
+        let snap = handle.snapshot();
+        let mut errors = Vec::new();
+        let mut started = Vec::new();
+        while let Some(ev) = handle.try_recv() {
+            match ev {
+                rc_player::PlayerEventOut::Failed { message, .. } => errors.push(message),
+                rc_player::PlayerEventOut::TrackStarted { index } => started.push(index),
+                _ => {}
+            }
+        }
+        (snap, errors, started)
+    };
+
+    for index in started {
+        record_started(state, index);
+    }
+
+    let spectrum = {
+        let audio = { state.player.lock().audio() };
+        capture_spectrum(&audio, &state.spectrum)
+    };
+    let queue_tracks = state.queue_tracks.lock().clone();
+
+    SnapshotDto {
+        position_ms: snap.position_ms,
+        duration_ms: snap.duration_ms,
+        playing: snap.playing,
+        phase: snap.phase.to_string(),
+        current: snap.current,
+        queue: snap.queue,
+        queue_tracks,
+        error: snap.error.clone(),
+        volume: snap.volume,
+        shuffle: snap.shuffle,
+        repeat: snap.repeat.as_str().to_string(),
+        eq_gains: snap.eq_gains,
+        eq_enabled: snap.eq_enabled,
+        device: snap.device.clone(),
+        spectrum,
+        errors,
+    }
+}
+
+fn refresh_snapshot(state: &AppState) -> Result<SnapshotDto, String> {
+    Ok(snapshot_inner(state))
+}
+
+#[tauri::command]
+async fn search_tracks(state: State<'_, AppState>, query: String) -> Result<Vec<Track>, String> {
+    let q = query.trim().to_string();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client = state.client.clone();
+    let page = tauri::async_runtime::spawn_blocking(move || client.search_tracks(&q, 30, None))
+        .await
+        .map_err(|e| format!("Ошибка поиска: {e}"))?
+        .map_err(|e| format!("Поиск не удался: {e}"))?;
+    let tracks = page
+        .items
+        .into_iter()
+        .map(|mut track| {
+            if let Some(hd) = track.artwork_hd() {
+                track.artwork_url = Some(hd);
+            }
+            track
+        })
+        .collect();
+    Ok(tracks)
+}
+
+#[tauri::command]
+fn play_track(state: State<'_, AppState>, track: Track) -> Result<(), String> {
+    let source = make_source(&state, &track)?;
+    state.queue_tracks.lock().push(track);
+    {
+        let player = state.player.lock();
+        player.handle().enqueue_and_play(source);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn enqueue_track(state: State<'_, AppState>, track: Track) -> Result<(), String> {
+    let source = make_source(&state, &track)?;
+    state.queue_tracks.lock().push(track);
+    {
+        let player = state.player.lock();
+        player.handle().enqueue(source);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn play_next(state: State<'_, AppState>, track: Track) -> Result<(), String> {
+    let source = make_source(&state, &track)?;
+    let at = {
+        let player = state.player.lock();
+        let snap = player.handle().snapshot();
+        let at = snap.current.map(|i| i + 1).unwrap_or(0);
+        player.handle().send(Command::PlayNext(source));
+        at
+    };
+    let mut queue = state.queue_tracks.lock();
+    let at = at.min(queue.len());
+    queue.insert(at, track);
+    Ok(())
+}
+
+#[tauri::command]
+fn player_toggle_pause(state: State<'_, AppState>) -> Result<(), String> {
+    state.player.lock().handle().toggle_pause();
+    Ok(())
+}
+
+#[tauri::command]
+fn player_next(state: State<'_, AppState>) -> Result<(), String> {
+    state.player.lock().handle().next();
+    Ok(())
+}
+
+#[tauri::command]
+fn player_prev(state: State<'_, AppState>) -> Result<(), String> {
+    state.player.lock().handle().previous();
+    Ok(())
+}
+
+#[tauri::command]
+fn player_seek(state: State<'_, AppState>, ms: u64) -> Result<(), String> {
+    state.player.lock().handle().seek_ms(ms);
+    Ok(())
+}
+
+#[tauri::command]
+fn player_set_volume(state: State<'_, AppState>, v: f32) -> Result<(), String> {
+    state.player.lock().handle().set_volume(v.clamp(0.0, 2.0));
+    Ok(())
+}
+
+#[tauri::command]
+fn player_set_shuffle(state: State<'_, AppState>, on: bool) -> Result<(), String> {
+    state.player.lock().handle().set_shuffle(on);
+    Ok(())
+}
+
+#[tauri::command]
+fn player_set_repeat(state: State<'_, AppState>, mode: String) -> Result<(), String> {
+    let parsed = match mode.as_str() {
+        "all" => RepeatMode::All,
+        "one" => RepeatMode::One,
+        _ => RepeatMode::Off,
+    };
+    state.player.lock().handle().set_repeat(parsed);
+    Ok(())
+}
+
+#[tauri::command]
+fn queue_remove(state: State<'_, AppState>, index: usize) -> Result<(), String> {
+    {
+        let player = state.player.lock();
+        player.handle().send(Command::RemoveAt(index));
+    }
+    let mut queue = state.queue_tracks.lock();
+    if index < queue.len() {
+        queue.remove(index);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn queue_jump(state: State<'_, AppState>, index: usize) -> Result<(), String> {
+    let len = state.queue_tracks.lock().len();
+    if index >= len {
+        return Err("Элемент очереди не найден".into());
+    }
+    state.player.lock().handle().play_index(index);
+    Ok(())
+}
+
+#[tauri::command]
+fn queue_clear(state: State<'_, AppState>) -> Result<(), String> {
+    {
+        let player = state.player.lock();
+        player.handle().send(Command::ClearQueue);
+    }
+    state.queue_tracks.lock().clear();
+    Ok(())
+}
+
+#[tauri::command]
+fn eq_set_enabled(state: State<'_, AppState>, on: bool) -> Result<(), String> {
+    state.player.lock().handle().set_eq_enabled(on);
+    Ok(())
+}
+
+#[tauri::command]
+fn eq_set_band(state: State<'_, AppState>, index: usize, gain: f32) -> Result<(), String> {
+    if index >= 10 {
+        return Err("Неверный индекс полосы эквалайзера".into());
+    }
+    state
+        .player
+        .lock()
+        .handle()
+        .set_eq_band(index, gain.clamp(-24.0, 24.0));
+    Ok(())
+}
+
+#[tauri::command]
+fn eq_apply_preset(state: State<'_, AppState>, key: String) -> Result<(), String> {
+    let normalized = key.trim().to_ascii_lowercase().replace('-', "_");
+    let found = rc_core::EQ_PRESETS
+        .iter()
+        .find(|(_, preset_key, _)| *preset_key == normalized)
+        .map(|(_, preset_key, _)| *preset_key);
+    let Some(preset_key) = found else {
+        return Err(format!("Неизвестный пресет эквалайзера: {key}"));
+    };
+    state
+        .player
+        .lock()
+        .handle()
+        .set_eq_preset(preset_key.to_string());
+    Ok(())
+}
+
+#[tauri::command]
+fn eq_reset(state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .player
+        .lock()
+        .handle()
+        .send(Command::SetEqGains([0.0; 10]));
+    Ok(())
+}
+
+#[tauri::command]
+fn get_snapshot(state: State<'_, AppState>) -> Result<SnapshotDto, String> {
+    refresh_snapshot(&state)
+}
+
+#[tauri::command]
+fn get_spectrum(state: State<'_, AppState>) -> Result<Vec<f32>, String> {
+    let audio = { state.player.lock().audio() };
+    Ok(capture_spectrum(&audio, &state.spectrum))
+}
+
+#[tauri::command]
+fn list_themes(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let dir = themes_dir_for(&state.paths);
+    ensure_example_theme(&dir);
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .map_err(|e| format!("Не удалось открыть папку тем: {e}"))?
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().is_file())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.to_ascii_lowercase().ends_with(".css"))
+        .collect();
+    names.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    Ok(names)
+}
+
+#[tauri::command]
+fn read_custom_css(state: State<'_, AppState>, name: String) -> Result<String, String> {
+    let trimmed = name.trim();
+    let file_name = Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if file_name.is_empty()
+        || file_name != trimmed
+        || !file_name.to_ascii_lowercase().ends_with(".css")
+    {
+        return Err("Недопустимое имя файла темы".into());
+    }
+    let dir = themes_dir_for(&state.paths);
+    ensure_example_theme(&dir);
+    fs::read_to_string(dir.join(file_name))
+        .map_err(|e| format!("Не удалось прочитать {file_name}: {e}"))
+}
+
+#[tauri::command]
+fn themes_folder_path(state: State<'_, AppState>) -> Result<String, String> {
+    let dir = themes_dir_for(&state.paths);
+    ensure_example_theme(&dir);
+    Ok(dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn open_themes_folder(state: State<'_, AppState>) -> Result<String, String> {
+    let dir = themes_dir_for(&state.paths);
+    ensure_example_theme(&dir);
+    let path_str = dir.to_string_lossy().to_string();
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Не удалось открыть папку тем: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Не удалось открыть папку тем: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Не удалось открыть папку тем: {e}"))?;
+    }
+    Ok(path_str)
+}
+
+#[tauri::command]
+fn list_history(state: State<'_, AppState>) -> Result<Vec<HistoryEntry>, String> {
+    Ok(state.history.lock().clone())
+}
+
+#[tauri::command]
+fn clear_history(state: State<'_, AppState>) -> Result<(), String> {
+    state.history.lock().clear();
+    save_history(&state.paths, &[]);
+    Ok(())
+}
+
+fn main() {
+    let paths = AppPaths::detect(false);
+    let _ = paths.ensure();
+    let themes_dir = themes_dir_for(&paths);
+    ensure_example_theme(&themes_dir);
+
+    let history = load_history(&paths);
+    let client = Arc::new(SoundCloudClient::new(Some(&paths.cache_dir)));
+    let cache = Cache::open(&paths.cache_dir, CACHE_BUDGET_BYTES).ok();
+
+    let config = PlayerConfig {
+        volume: 0.8,
+        ..PlayerConfig::default()
+    };
+    let player = Player::start(config.clone()).or_else(|_| {
+        Player::start(PlayerConfig {
+            open_audio: false,
+            ..config
+        })
+    });
+    let player = match player {
+        Ok(player) => player,
+        Err(err) => {
+            eprintln!("rustcloud: failed to start playback coordinator: {err}");
+            std::process::exit(1);
+        }
+    };
+    let rate = player.audio().sample_rate();
+    let spectrum = SpectrumState {
+        analyzer: SpectrumAnalyzer::new(FFT_SIZE, VIS_BANDS, rate),
+        buf: Vec::with_capacity(8192),
+    };
+
+    let state = AppState {
+        client,
+        cache,
+        paths,
+        player: Mutex::new(player),
+        spectrum: Mutex::new(spectrum),
+        queue_tracks: Mutex::new(Vec::new()),
+        history: Mutex::new(history),
+    };
+
+    tauri::Builder::default()
+        .manage(state)
+        .invoke_handler(tauri::generate_handler![
+            search_tracks,
+            play_track,
+            enqueue_track,
+            play_next,
+            player_toggle_pause,
+            player_next,
+            player_prev,
+            player_seek,
+            player_set_volume,
+            player_set_shuffle,
+            player_set_repeat,
+            queue_remove,
+            queue_jump,
+            queue_clear,
+            eq_set_enabled,
+            eq_set_band,
+            eq_apply_preset,
+            eq_reset,
+            get_snapshot,
+            get_spectrum,
+            list_themes,
+            read_custom_css,
+            themes_folder_path,
+            open_themes_folder,
+            list_history,
+            clear_history
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running RustCloud");
+}

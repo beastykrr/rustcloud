@@ -1,0 +1,19 @@
+[package]
+name = "rustcloud-tauri"
+version = "0.1.0"
+edition = "2021"
+description = "RustCloud Tauri desktop shell"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+parking_lot = { workspace = true }
+rc-core = { workspace = true }
+rc-net = { workspace = true }
+rc-cache = { workspace = true }
+rc-audio = { workspace = true }
+rc-player = { workspace = true }

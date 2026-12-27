@@ -1,0 +1,134 @@
+import type { HistoryEntry, Track } from '../types';
+import { formatCount, formatDuration, formatPlayedAt } from '../format';
+import { Artwork } from './Artwork';
+import { MusicNoteIcon, NextIcon, PauseIcon, PlayCountIcon, PlayIcon, PlusIcon } from './Icons';
+
+interface HistoryViewProps {
+  entries: HistoryEntry[];
+  activeTrackId: number | null;
+  playing: boolean;
+  onPlay: (track: Track) => void;
+  onTogglePause: () => void;
+  onEnqueue: (track: Track) => void;
+  onPlayNext: (track: Track) => void;
+  onClear: () => void;
+}
+
+export function HistoryView({
+  entries,
+  activeTrackId,
+  playing,
+  onPlay,
+  onTogglePause,
+  onEnqueue,
+  onPlayNext,
+  onClear,
+}: HistoryViewProps) {
+  return (
+    <div className="view">
+      <div className="history-head">
+        <div>
+          <h1 className="view-title">История прослушиваний</h1>
+          <p className="view-sub" style={{ marginBottom: 0 }}>
+            Последние треки, которые запускались в RustCloud.
+          </p>
+        </div>
+        {entries.length > 0 && (
+          <button type="button" className="btn" onClick={onClear}>
+            Очистить историю
+          </button>
+        )}
+      </div>
+
+      {entries.length === 0 ? (
+        <div className="message-box">
+          <span className="empty-big">
+            <MusicNoteIcon size={34} />
+          </span>
+          <span className="strong">История пока пуста</span>
+          <span>Запустите любой трек из поиска — и он появится здесь.</span>
+        </div>
+      ) : (
+        <div className="history-list">
+          {entries.map((entry) => {
+            const { track } = entry;
+            const active = activeTrackId === track.id;
+            return (
+              <div
+                key={`${track.id}-${entry.played_at_unix}`}
+                className="history-row"
+                role="button"
+                tabIndex={0}
+                onClick={() => {
+                  if (active) onTogglePause();
+                  else onPlay(track);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault();
+                    if (active) onTogglePause();
+                    else onPlay(track);
+                  }
+                }}
+              >
+                <Artwork url={track.artwork_url} className="history-art" iconSize={20} />
+                <button
+                  type="button"
+                  className="play-circle small"
+                  title={active && playing ? 'Пауза' : 'Слушать'}
+                  aria-label={active && playing ? 'Пауза' : `Слушать ${track.title}`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    if (active) onTogglePause();
+                    else onPlay(track);
+                  }}
+                >
+                  {active && playing ? <PauseIcon size={13} /> : <PlayIcon size={12} />}
+                </button>
+                <div className="history-text">
+                  <div className={`history-title${active ? ' active' : ''}`}>{track.title}</div>
+                  <div className="history-artist">
+                    {track.artist || 'Неизвестный исполнитель'}
+                    {track.genre ? ` · ${track.genre}` : ''} · {formatDuration(track.duration_ms)}
+                  </div>
+                  <div className="history-likes">
+                    <PlayCountIcon size={9} /> {formatCount(track.playback_count)}
+                  </div>
+                </div>
+                <div className="history-side">
+                  <span className="history-time">{formatPlayedAt(entry.played_at_unix)}</span>
+                  <div className="history-actions">
+                    <button
+                      type="button"
+                      className="icon-btn small-btn"
+                      title="В очередь"
+                      aria-label="Добавить в очередь"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onEnqueue(track);
+                      }}
+                    >
+                      <PlusIcon size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn small-btn"
+                      title="Играть следующим"
+                      aria-label="Играть следующим"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onPlayNext(track);
+                      }}
+                    >
+                      <NextIcon size={13} />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}

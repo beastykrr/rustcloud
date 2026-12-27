@@ -1,0 +1,296 @@
+import { memo, useMemo } from 'react';
+import type { MouseEvent } from 'react';
+import type { HistoryEntry, Track } from '../types';
+import { clamp, formatCount, formatDuration } from '../format';
+import { Artwork } from './Artwork';
+import { MusicNoteIcon, NextIcon, PauseIcon, PlayCountIcon, PlayIcon, PlusIcon } from './Icons';
+
+interface SearchViewProps {
+  searchedQuery: string;
+  results: Track[];
+  searching: boolean;
+  error: string | null;
+  history: HistoryEntry[];
+  activeTrackId: number | null;
+  playing: boolean;
+  positionMs: number;
+  durationMs: number;
+  onQuickSearch: (tag: string) => void;
+  onPlay: (track: Track) => void;
+  onTogglePause: () => void;
+  onSeek: (ms: number) => void;
+  onEnqueue: (track: Track) => void;
+  onPlayNext: (track: Track) => void;
+}
+
+const QUICK_TAGS = ['Phonk', 'Lo-Fi', 'Electronic', 'Hip-Hop', 'Synthwave', 'Ambient', 'Rock'];
+const WAVE_BARS = 120;
+
+function waveHeights(id: number): number[] {
+  let seed = (id % 2147483647) || 1;
+  const out: number[] = [];
+  for (let i = 0; i < WAVE_BARS; i += 1) {
+    seed = (seed * 48271) % 2147483647;
+    const noise = seed / 2147483647;
+    const swell = 0.45 + 0.35 * Math.sin((i / WAVE_BARS) * Math.PI * 3 + (id % 10));
+    const value = 0.2 + (noise * 0.6 + Math.abs(swell) * 0.45) * 0.85;
+    out.push(clamp(value, 0.16, 1));
+  }
+  return out;
+}
+
+interface TrackRowProps {
+  track: Track;
+  active: boolean;
+  playing: boolean;
+  progress: number;
+  durationMs: number;
+  onPlay: (track: Track) => void;
+  onTogglePause: () => void;
+  onSeek: (ms: number) => void;
+  onEnqueue: (track: Track) => void;
+  onPlayNext: (track: Track) => void;
+}
+
+const TrackRow = memo(function TrackRow({
+  track,
+  active,
+  playing,
+  progress,
+  durationMs,
+  onPlay,
+  onTogglePause,
+  onSeek,
+  onEnqueue,
+  onPlayNext,
+}: TrackRowProps) {
+  const heights = useMemo(() => waveHeights(track.id), [track.id]);
+  const total = durationMs > 0 ? durationMs : track.duration_ms;
+
+  const handlePlayPause = () => {
+    if (active) onTogglePause();
+    else onPlay(track);
+  };
+
+  const handleWaveClick = (event: MouseEvent<HTMLDivElement>) => {
+    if (!active) {
+      onPlay(track);
+      return;
+    }
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0 || total <= 0) return;
+    const fraction = clamp((event.clientX - rect.left) / rect.width, 0, 1);
+    onSeek(fraction * total);
+  };
+
+  return (
+    <article className={`track-row${active ? ' active' : ''}`}>
+      <div className="track-art-wrap">
+        <Artwork url={track.artwork_url} className="track-art" iconSize={30} />
+        <button
+          type="button"
+          className="art-overlay"
+          title={active && playing ? 'Пауза' : 'Слушать'}
+          aria-label={active && playing ? 'Пауза' : `Слушать ${track.title}`}
+          onClick={handlePlayPause}
+        >
+          {active && playing ? <PauseIcon size={20} /> : <PlayIcon size={20} />}
+        </button>
+      </div>
+
+      <button
+        type="button"
+        className="play-circle"
+        title={active && playing ? 'Пауза' : 'Слушать'}
+        aria-label={active && playing ? 'Пауза' : `Слушать ${track.title}`}
+        onClick={handlePlayPause}
+      >
+        {active && playing ? <PauseIcon size={15} /> : <PlayIcon size={14} />}
+      </button>
+
+      <div className="track-body">
+        <div className="track-head">
+          <div className="track-titles">
+            <div className="track-artist">{track.artist || 'Неизвестный исполнитель'}</div>
+            <div className="track-title">{track.title}</div>
+          </div>
+          <div className="track-meta">
+            {track.genre && <span className="genre-tag">{track.genre}</span>}
+            <span className="track-duration">{formatDuration(track.duration_ms)}</span>
+          </div>
+        </div>
+
+        <div
+          className="waveform"
+          role="presentation"
+          title={active ? 'Перейти к позиции' : 'Воспроизвести трек'}
+          onClick={handleWaveClick}
+        >
+          {heights.map((height, index) => {
+            const start = index / heights.length;
+            const end = (index + 1) / heights.length;
+            const fill = clamp((progress - start) / (end - start), 0, 1);
+            return (
+              <span key={index} className="wave-bar" style={{ height: `${Math.round(height * 100)}%` }}>
+                <i style={{ height: `${Math.round(fill * 100)}%` }} />
+              </span>
+            );
+          })}
+        </div>
+
+        <div className="track-foot">
+          <button type="button" className="mini-btn" onClick={() => onEnqueue(track)}>
+            <PlusIcon size={13} />
+            В очередь
+          </button>
+          <button type="button" className="mini-btn" onClick={() => onPlayNext(track)}>
+            <NextIcon size={12} />
+            Играть следующим
+          </button>
+          <span className="play-count" title="Количество прослушиваний">
+            <PlayCountIcon size={10} />
+            {formatCount(track.playback_count)}
+          </span>
+        </div>
+      </div>
+    </article>
+  );
+});
+
+function RecentCard({ entry, onPlay }: { entry: HistoryEntry; onPlay: (track: Track) => void }) {
+  const { track } = entry;
+  return (
+    <button
+      type="button"
+      className="recent-card"
+      title={`Слушать: ${track.artist} — ${track.title}`}
+      onClick={() => onPlay(track)}
+    >
+      <Artwork url={track.artwork_url} className="recent-art" iconSize={18} />
+      <div className="recent-text">
+        <div className="recent-title">{track.title}</div>
+        <div className="recent-artist">{track.artist || 'Неизвестный исполнитель'}</div>
+      </div>
+    </button>
+  );
+}
+
+export function SearchView({
+  searchedQuery,
+  results,
+  searching,
+  error,
+  history,
+  activeTrackId,
+  playing,
+  positionMs,
+  durationMs,
+  onQuickSearch,
+  onPlay,
+  onTogglePause,
+  onSeek,
+  onEnqueue,
+  onPlayNext,
+}: SearchViewProps) {
+  const showStart = !searchedQuery && !searching && results.length === 0;
+  const recent = history.slice(0, 6);
+
+  if (showStart) {
+    return (
+      <div className="view start-screen">
+        <h1 className="start-title">Что послушаем сегодня?</h1>
+        <p className="start-sub">
+          Найдите трек по названию или исполнителю в строке поиска сверху — или начните с подборки ниже.
+        </p>
+        <div className="quick-tags">
+          {QUICK_TAGS.map((tag) => (
+            <button key={tag} type="button" className="quick-tag" onClick={() => onQuickSearch(tag)}>
+              {tag}
+            </button>
+          ))}
+        </div>
+
+        <section>
+          <div className="section-heading">
+            <span>Недавно прослушано</span>
+          </div>
+          {recent.length === 0 ? (
+            <div className="recent-empty">
+              <MusicNoteIcon size={22} />
+              <span>Здесь появятся треки, которые вы запустите.</span>
+            </div>
+          ) : (
+            <div className="recent-grid">
+              {recent.map((entry) => (
+                <RecentCard key={`${entry.track.id}-${entry.played_at_unix}`} entry={entry} onPlay={onPlay} />
+              ))}
+            </div>
+          )}
+        </section>
+      </div>
+    );
+  }
+
+  const activeDuration = activeTrackId !== null ? durationMs || 0 : 0;
+  const progress = activeTrackId !== null && activeDuration > 0 ? clamp(positionMs / activeDuration, 0, 1) : 0;
+
+  return (
+    <div className="view">
+      <div className="search-header">
+        <h2>Результаты поиска</h2>
+        {searchedQuery && <span className="search-count">{searching ? 'Ищем…' : `«${searchedQuery}» · ${results.length}`}</span>}
+      </div>
+
+      {searching && results.length === 0 && (
+        <div className="searching-box">
+          <span className="spinner" />
+          <span>Поиск треков…</span>
+        </div>
+      )}
+
+      {!searching && error && (
+        <div className="message-box">
+          <span className="strong">Не удалось выполнить поиск</span>
+          <span>{error}</span>
+        </div>
+      )}
+
+      {!searching && !error && results.length === 0 && searchedQuery && (
+        <div className="message-box">
+          <span className="strong">Ничего не найдено по запросу «{searchedQuery}»</span>
+          <span>Попробуйте изменить запрос или выбрать один из быстрых жанров ниже.</span>
+          <div className="quick-tags" style={{ marginTop: 12, marginBottom: 0 }}>
+            {QUICK_TAGS.map((tag) => (
+              <button key={tag} type="button" className="quick-tag" onClick={() => onQuickSearch(tag)}>
+                {tag}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {results.length > 0 && (
+        <div className="track-list">
+          {results.map((track) => {
+            const active = activeTrackId === track.id;
+            return (
+              <TrackRow
+                key={track.id}
+                track={track}
+                active={active}
+                playing={playing}
+                progress={active ? progress : 0}
+                durationMs={active ? activeDuration || track.duration_ms : track.duration_ms}
+                onPlay={onPlay}
+                onTogglePause={onTogglePause}
+                onSeek={onSeek}
+                onEnqueue={onEnqueue}
+                onPlayNext={onPlayNext}
+              />
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
