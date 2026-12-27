@@ -25,6 +25,7 @@
 //! reports back to the coordinator, which then starts the next queue entry (or stops).
 
 pub mod coordinator;
+pub mod online;
 pub mod queue;
 pub mod source;
 
@@ -35,6 +36,7 @@ use rc_audio::SharedAudio;
 use rc_core::{EqBandSetting, Failure, PlaybackPhase};
 
 pub use coordinator::{Command, Player, PlayerConfig, PlayerEventOut, PlayerHandle};
+pub use online::{SoundCloudFetcher, SoundCloudStreamSource, StreamFetcher};
 pub use queue::{Queue, RepeatMode};
 pub use source::{AbortHandle, LocalFileSource, OpenedStream, SourceError, StreamFeeder, StreamSource};
 
