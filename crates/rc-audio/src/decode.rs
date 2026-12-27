@@ -58,6 +58,8 @@ pub struct StreamDecoder {
     source_channels: usize,
     /// Frames to drop from the start (HLS seek offset inside the start segment).
     skip_frames: u64,
+    /// Total frames declared by the container, when it declares them at all.
+    declared_frames: Option<u64>,
     scratch: Vec<f32>,
     out: Vec<f32>,
     packets: u64,
@@ -108,12 +110,35 @@ impl StreamDecoder {
             .map(|c| c.count())
             .filter(|c| *c > 0)
             .unwrap_or(2);
+
+        // Declared length, in frames at the source rate. `num_frames` counts playable frames and
+        // is exact when the container provides it; otherwise the track duration is converted
+        // through the track timebase. Fragmented MP4 and live streams report neither, and the
+        // caller then falls back to metadata from the streaming plan.
+        let declared_frames = track.num_frames.or_else(|| {
+            let duration = track.duration?;
+            let ms = match track.time_base {
+                Some(time_base) => {
+                    let time = time_base.calc_duration(duration)?;
+                    time.as_millis()
+                }
+                // No timebase: the duration is assumed to be already in milliseconds.
+                None => i128::from(duration.get()),
+            };
+            if ms <= 0 {
+                return None;
+            }
+            let frames = (ms as u128 * sample_rate as u128) / 1000;
+            u64::try_from(frames).ok()
+        });
+
         Ok(Self {
             format,
             decoder,
             sample_rate,
             source_channels,
             skip_frames: 0,
+            declared_frames,
             scratch: Vec::new(),
             out: Vec::new(),
             packets: 0,
@@ -138,6 +163,15 @@ impl StreamDecoder {
     /// starting HLS segment). Frames already emitted are unaffected.
     pub fn skip_frames(&mut self, frames: u64) {
         self.skip_frames = frames;
+    }
+
+    /// Total frames declared by the container, when it declares them at all.
+    ///
+    /// Used by seek-aware sources to answer "how long is this media" before the first packet is
+    /// decoded; fragmented MP4 and live streams usually report `None` here, in which case the
+    /// caller falls back to metadata from the streaming plan.
+    pub fn declared_duration_frames(&self) -> Option<u64> {
+        self.declared_frames
     }
 
     pub fn packets_seen(&self) -> u64 {
