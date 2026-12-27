@@ -154,7 +154,8 @@ export function TrackPanel({
       .getTrackComments(track.id, null)
       .then((page) => {
         if (cancelled) return;
-        setComments(page.comments);
+        const seen = new Set<number>();
+        setComments(page.comments.filter((item) => (seen.has(item.id) ? false : (seen.add(item.id), true))));
         setNextHref(page.next_href);
       })
       .catch((err) => {
@@ -176,9 +177,16 @@ export function TrackPanel({
       const page = await api.getTrackComments(track.id, nextHref);
       setComments((prev) => {
         const seen = new Set(prev.map((item) => item.id));
-        return [...prev, ...page.comments.filter((item) => !seen.has(item.id))];
+        const merged = [...prev];
+        for (const item of page.comments) {
+          if (seen.has(item.id)) continue;
+          seen.add(item.id);
+          merged.push(item);
+        }
+        return merged;
       });
-      setNextHref(page.next_href);
+      // A repeated cursor would make «Показать ещё» fetch the same page forever.
+      setNextHref(page.next_href && page.next_href !== nextHref ? page.next_href : null);
     } catch (err) {
       setMoreError(errText(err));
     } finally {

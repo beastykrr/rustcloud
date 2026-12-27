@@ -426,9 +426,15 @@ fn spawn_player_observer(app: tauri::AppHandle) {
                             if !history_sent.contains(&tid) && since.elapsed() >= PLAY_HISTORY_AFTER {
                                 history_sent.insert(tid);
                                 let client = state.client.clone();
+                                let ping_app = app.clone();
                                 std::thread::spawn(move || {
                                     if let Err(err) = client.record_play(TrackId(tid)) {
-                                        eprintln!("rustcloud: play-history ping failed: {err}");
+                                        if matches!(err, rc_net::NetError::TokenRejected) {
+                                            let ping_state = ping_app.state::<AppState>();
+                                            library::expire_oauth(&ping_state, &ping_app);
+                                        } else {
+                                            eprintln!("rustcloud: play-history ping failed: {err}");
+                                        }
                                     }
                                 });
                             }
@@ -488,9 +494,10 @@ fn spawn_player_observer(app: tauri::AppHandle) {
 fn set_webview_hidden(window: &tauri::WebviewWindow, hidden: bool) {
     let _ = window.with_webview(move |webview| {
         use webview2_com::Microsoft::Web::WebView2::Win32::{
-            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
             COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
         };
+        use webview2_com::TrySuspendCompletedHandler;
         use windows_core::Interface;
         let controller = webview.controller();
         unsafe {
@@ -503,6 +510,17 @@ fn set_webview_hidden(window: &tauri::WebviewWindow, hidden: bool) {
                         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
                     };
                     let _ = core19.SetMemoryUsageTargetLevel(level);
+                }
+                if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                    if hidden {
+                        // The controller is hidden above, so WebView2 may freeze its process tree.
+                        let handler =
+                            TrySuspendCompletedHandler::create(Box::new(|_hr, _ok| Ok(())));
+                        let _ = core3.TrySuspend(&handler);
+                    } else {
+                        // Resume is a no-op when the WebView was never suspended.
+                        let _ = core3.Resume();
+                    }
                 }
             }
         }
@@ -608,6 +626,20 @@ fn play_track(state: State<'_, AppState>, track: Track) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn play_track_at(state: State<'_, AppState>, track: Track, start_ms: u64) -> Result<(), String> {
+    let source = make_source(&state, &track)?;
+    state.queue_tracks.lock().push(track);
+    state
+        .player
+        .lock()
+        .handle()
+        .enqueue_and_play_at(source, start_ms);
+    state.bump_queue();
+    state.wake.notify();
+    Ok(())
+}
+
+#[tauri::command]
 fn play_context(
     state: State<'_, AppState>,
     tracks: Vec<Track>,
@@ -650,13 +682,12 @@ fn enqueue_track(state: State<'_, AppState>, track: Track) -> Result<(), String>
 #[tauri::command]
 fn play_next(state: State<'_, AppState>, track: Track) -> Result<(), String> {
     let source = make_source(&state, &track)?;
-    let at = {
-        let player = state.player.lock();
-        let snap = player.handle().snapshot();
-        let at = snap.current.map(|i| i + 1).unwrap_or(0);
-        player.handle().send(Command::PlayNext(source));
-        at
-    };
+    // Ask the coordinator where the entry actually landed: an auto-advance racing between a
+    // snapshot read and the insert would otherwise put the mirror and the player out of sync.
+    let handle = state.player.lock().handle().clone();
+    let at = handle
+        .play_next_sync(source)
+        .ok_or_else(|| "Плеер недоступен".to_string())?;
     let mut queue = state.queue_tracks.lock();
     let at = at.min(queue.len());
     queue.insert(at, track);
@@ -860,7 +891,7 @@ fn list_themes(state: State<'_, AppState>) -> Result<Vec<String>, String> {
         .filter_map(|entry| entry.file_name().into_string().ok())
         .filter(|name| name.to_ascii_lowercase().ends_with(".css"))
         .collect();
-    names.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    names.sort_by_key(|a| a.to_ascii_lowercase());
     Ok(names)
 }
 
@@ -1064,6 +1095,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             search_tracks,
             play_track,
+            play_track_at,
             play_context,
             enqueue_track,
             play_next,

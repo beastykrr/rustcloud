@@ -692,6 +692,9 @@ pub struct SoundCloudClient {
     /// Optional SoundCloud OAuth token; when present every API request carries
     /// `Authorization: OAuth <token>`.
     oauth_token: RwLock<Option<String>>,
+    /// Set once SoundCloud answers 401 to the attached token. The stale token stops being sent
+    /// so anonymous endpoints (search, tracks, streams) keep working until the app clears it.
+    oauth_rejected: AtomicBool,
     cache_path: Option<PathBuf>,
     last_discovery_failed: AtomicBool,
 }
@@ -719,6 +722,7 @@ impl SoundCloudClient {
             client_id: RwLock::new(cached.unwrap_or_default()),
             refresh_lock: Mutex::new(()),
             oauth_token: RwLock::new(None),
+            oauth_rejected: AtomicBool::new(false),
             cache_path,
             last_discovery_failed: AtomicBool::new(false),
         }
@@ -726,10 +730,24 @@ impl SoundCloudClient {
 
     pub fn set_token(&self, token: Option<String>) {
         *self.oauth_token.write() = token.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+        self.oauth_rejected.store(false, Ordering::Relaxed);
+    }
+
+    /// Token that is still eligible to be attached to requests.
+    fn active_token(&self) -> Option<String> {
+        if self.oauth_rejected.load(Ordering::Relaxed) {
+            None
+        } else {
+            self.oauth_token.read().clone()
+        }
+    }
+
+    fn mark_token_rejected(&self) {
+        self.oauth_rejected.store(true, Ordering::Relaxed);
     }
 
     pub fn has_token(&self) -> bool {
-        self.oauth_token.read().is_some()
+        self.active_token().is_some()
     }
 
     pub fn oauth_token(&self) -> Option<String> {
@@ -737,7 +755,14 @@ impl SoundCloudClient {
     }
 
     fn require_token(&self) -> Result<String, NetError> {
-        self.oauth_token.read().clone().ok_or(NetError::Auth)
+        if let Some(token) = self.active_token() {
+            return Ok(token);
+        }
+        if self.oauth_rejected.load(Ordering::Relaxed) {
+            Err(NetError::TokenRejected)
+        } else {
+            Err(NetError::Auth)
+        }
     }
 
     pub fn cached_client_id(&self) -> String {
@@ -820,9 +845,13 @@ impl SoundCloudClient {
             let cid = self.client_id()?;
             let full = Self::with_client_id(url, &cid);
             let mut req = self.agent.get(&full).header("User-Agent", USER_AGENT).header("Accept", "application/json");
-            let token = self.oauth_token.read().clone();
+            let token = self.active_token();
             if token.is_none() && oauth {
-                return Err(NetError::Auth);
+                return Err(if self.oauth_rejected.load(Ordering::Relaxed) {
+                    NetError::TokenRejected
+                } else {
+                    NetError::Auth
+                });
             }
             if let Some(token) = &token {
                 req = req.header("Authorization", &format!("OAuth {token}"));
@@ -838,7 +867,13 @@ impl SoundCloudClient {
                 }
                 Err(ureq::Error::StatusCode(401)) => {
                     if token.is_some() {
-                        return Err(NetError::TokenRejected);
+                        self.mark_token_rejected();
+                        if oauth {
+                            return Err(NetError::TokenRejected);
+                        }
+                        // Public endpoint: retry anonymously so search/playback keep working
+                        // while the UI reports the expired token.
+                        continue;
                     }
                     if attempted_refresh {
                         return Err(NetError::Auth);
@@ -861,9 +896,13 @@ impl SoundCloudClient {
     /// POST a JSON body (OAuth token attached when present). Reads a JSON response, tolerating
     /// an empty body. Non-2xx responses become typed errors.
     fn post_json(&self, url: &str, body: &Value, require_auth: bool) -> Result<Value, NetError> {
-        let token = self.oauth_token.read().clone();
+        let token = self.active_token();
         if require_auth && token.is_none() {
-            return Err(NetError::Auth);
+            return Err(if self.oauth_rejected.load(Ordering::Relaxed) {
+                NetError::TokenRejected
+            } else {
+                NetError::Auth
+            });
         }
         let cid = self.client_id()?;
         let full = Self::with_client_id(url, &cid);
@@ -886,6 +925,9 @@ impl SoundCloudClient {
             }
             Err(ureq::Error::StatusCode(401)) => {
                 if token.is_some() {
+                    self.mark_token_rejected();
+                    Err(NetError::TokenRejected)
+                } else if self.oauth_rejected.load(Ordering::Relaxed) {
                     Err(NetError::TokenRejected)
                 } else {
                     Err(NetError::Auth)
@@ -924,7 +966,10 @@ impl SoundCloudClient {
         };
         match result {
             Ok(_) => Ok(()),
-            Err(ureq::Error::StatusCode(401)) => Err(NetError::TokenRejected),
+            Err(ureq::Error::StatusCode(401)) => {
+                self.mark_token_rejected();
+                Err(NetError::TokenRejected)
+            }
             Err(ureq::Error::StatusCode(403)) => Err(NetError::Auth),
             Err(e) => Err(e.into()),
         }
@@ -1771,6 +1816,78 @@ mod tests {
         assert!(c.has_token());
         c.set_token(Some("   ".into()));
         assert!(!c.has_token());
+    }
+
+    #[test]
+    fn rejected_token_is_marked_and_reset_by_set_token() {
+        let c = SoundCloudClient::new(None);
+        c.set_token(Some("tok".into()));
+        assert!(c.has_token());
+        c.mark_token_rejected();
+        assert!(!c.has_token());
+        assert_eq!(c.require_token(), Err(NetError::TokenRejected));
+        c.set_token(Some("new".into()));
+        assert!(c.has_token());
+        assert_eq!(c.require_token().as_deref(), Ok("new"));
+        c.set_token(None);
+        assert!(!c.has_token());
+        assert_eq!(c.require_token(), Err(NetError::Auth));
+    }
+
+    #[test]
+    fn public_request_retries_anonymously_after_rejected_token() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(CLIENT_ID_FILE), "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_server = seen.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let has_auth = request.contains("authorization:");
+                seen_server.lock().unwrap().push(has_auth);
+                let response = if has_auth {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                };
+                stream.write_all(response.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        let c = SoundCloudClient::new(Some(dir.path()));
+        c.set_token(Some("expired".into()));
+        let v = c.get_json(&format!("http://{addr}/public"), false).unwrap();
+        assert_eq!(v["ok"], true);
+        assert!(!c.has_token());
+        let headers = seen.lock().unwrap().clone();
+        assert_eq!(headers, vec![true, false]);
+        server.join().unwrap();
+
+        // Authenticated requests surface TokenRejected instead of retrying anonymously.
+        c.set_token(Some("expired-again".into()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        let err = c.get_json(&format!("http://{addr}/me"), true).unwrap_err();
+        assert_eq!(err, NetError::TokenRejected);
+        assert!(!c.has_token());
+        server.join().unwrap();
     }
 
     #[test]

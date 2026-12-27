@@ -5,7 +5,9 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use rc_core::{AppPaths, HistoryEntry, Track, TrackId};
 use serde::{Deserialize, Serialize};
@@ -195,9 +197,45 @@ pub fn load_settings(paths: &AppPaths) -> AppStateDto {
     dto
 }
 
+static SETTINGS_SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Atomically persist `settings.json`: write `settings.json.tmp` next to it, fsync, then rename
+/// over the target (retrying briefly for transient Windows sharing violations).
 pub fn save_settings(paths: &AppPaths, state: &AppStateDto) -> Result<(), String> {
-    rc_core::save_json(&settings_path(paths), state)
-        .map_err(|e| format!("Не удалось сохранить настройки: {e}"))
+    let _guard = SETTINGS_SAVE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = settings_path(paths);
+    let tmp = paths.root.join("settings.json.tmp");
+    let bytes = serde_json::to_vec_pretty(state)
+        .map_err(|e| format!("Не удалось сохранить настройки: {e}"))?;
+    if let Err(e) = fs::create_dir_all(&paths.root) {
+        return Err(format!("Не удалось сохранить настройки: {e}"));
+    }
+    let written = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Не удалось сохранить настройки: {e}"));
+    }
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match fs::rename(&tmp, &path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    let detail = last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "не удалось переименовать временный файл".into());
+    Err(format!("Не удалось сохранить настройки: {detail}"))
 }
 
 #[cfg(test)]
@@ -232,7 +270,7 @@ mod tests {
                 user_id: 42,
                 avatar_url: None,
             }),
-            history: (0..60).map(|i| entry(i % 45, i as u64)).collect(),
+            history: (0..60).map(|i| entry(i % 45, i)).collect(),
             local_likes: vec![track(1), track(1), track(2)],
             theme: ThemeSettings {
                 base_mode: "weird".into(),
@@ -310,6 +348,7 @@ mod tests {
         state.minimize_to_tray = false;
         state.sanitize();
         save_settings(&paths, &state).unwrap();
+        assert!(!paths.root.join("settings.json.tmp").exists());
         let reloaded = load_settings(&paths);
         assert_eq!(reloaded, state);
         assert_eq!(reloaded.theme.seed_color, "#A855F7");

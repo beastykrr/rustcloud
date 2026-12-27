@@ -210,9 +210,24 @@ impl Queue {
     }
 
     /// Insert after the current track, which is what "play next" does in the UI.
+    ///
+    /// With shuffle on, rebuild_order() re-randomises the whole tail, so the inserted entry has
+    /// to be pinned directly behind the current track in the permutation — "play next" must mean
+    /// next regardless of shuffle.
     pub fn insert_next(&mut self, source: Arc<dyn StreamSource>) -> u64 {
         let at = self.current.map(|i| i + 1).unwrap_or(0);
-        self.insert_at(at, source)
+        let id = self.next_id;
+        self.next_id += 1;
+        self.entries.insert(at, Entry { id, source });
+        if self.shuffle {
+            self.rebuild_order();
+            if let Some(pos) = self.order.iter().position(|&i| i == at) {
+                self.order.remove(pos);
+                let target = if self.current.is_some() { 1.min(self.order.len()) } else { 0 };
+                self.order.insert(target, at);
+            }
+        }
+        id
     }
 
     fn insert_at(&mut self, at: usize, source: Arc<dyn StreamSource>) -> u64 {
@@ -423,6 +438,31 @@ mod tests {
         q.set_current(Some(0));
         q.insert_next(src("c"));
         assert_eq!(labels(&q), vec!["a.wav", "c.wav", "b.wav"]);
+    }
+
+    #[test]
+    fn insert_next_plays_immediately_after_current_with_shuffle_on() {
+        let mut q = Queue::with_seed(0x5EED);
+        for n in ["a", "b", "c", "d", "e"] {
+            q.push(src(n));
+        }
+        q.set_shuffle(true);
+        q.set_current(Some(2));
+        let id = q.insert_next(src("x"));
+        let inserted = q.index_of_track(TrackId(id)).expect("inserted entry exists");
+        assert_eq!(inserted, 3, "inserted directly after current in storage");
+        assert_eq!(q.peek_next(false), Some(inserted), "shuffle must respect play-next");
+        assert_eq!(q.peek_next(true), Some(inserted), "auto-advance must pick play-next too");
+        let start = q.current_index().unwrap();
+        let mut seen = vec![start];
+        for _ in 0..5 {
+            seen.push(q.advance(false).unwrap());
+        }
+        assert_eq!(q.advance(false), Some(start), "cycle wraps back to the original anchor");
+        seen.sort_unstable();
+        let mut expected: Vec<usize> = (0..6).collect();
+        expected.sort_unstable();
+        assert_eq!(seen, expected, "shuffle still visits every entry exactly once");
     }
 
     #[test]

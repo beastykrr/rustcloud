@@ -6,7 +6,7 @@ use rc_net::{NetError, SoundCloudClient};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use tauri::State;
+use tauri::{Emitter, State};
 
 use crate::state::{sanitize_oauth_token, save_settings, ProfileRef};
 use crate::{color, AppState};
@@ -90,19 +90,61 @@ pub struct AccountStatusDto {
     pub minimize_to_tray: bool,
 }
 
+/// User-facing explanation when SoundCloud answers 401 to the stored OAuth token.
+pub const OAUTH_EXPIRED_MESSAGE: &str =
+    "OAuth-токен SoundCloud истёк или отклонён — войдите заново в профиле; поиск и воспроизведение работают без входа";
+
 fn net_error(context: &str, err: NetError) -> String {
     match err {
         NetError::NotFound => format!("{context}: профиль или трек не найден в SoundCloud"),
         NetError::RateLimited => format!("{context}: SoundCloud временно ограничил запросы, попробуйте позже"),
         NetError::Auth => format!("{context}: требуется OAuth-токен SoundCloud"),
-        NetError::TokenRejected => {
-            format!("{context}: SoundCloud отклонил OAuth-токен — проверьте, что значение cookie oauth_token скопировано целиком")
-        }
+        NetError::TokenRejected => format!("{context}: {OAUTH_EXPIRED_MESSAGE}"),
         NetError::Api(message) => format!("{context}: SoundCloud отклонил запрос ({message})"),
         NetError::Network(message) => format!("{context}: сетевая ошибка ({message})"),
         NetError::Parse(message) => format!("{context}: не удалось разобрать ответ SoundCloud ({message})"),
         other => format!("{context}: {other}"),
     }
+}
+
+/// Clear an OAuth token rejected with HTTP 401 from memory and `settings.json`, and tell the
+/// frontend once so it can show the expiry notice without retrying the dead token in a loop.
+pub fn expire_oauth(state: &AppState, app: &tauri::AppHandle) {
+    let had_token = state.client.has_token() || state.client.oauth_token().is_some();
+    let snapshot = {
+        let mut settings = state.settings.lock();
+        let had_setting = settings.oauth_token.take().is_some();
+        let snapshot = had_setting.then(|| settings.clone());
+        (had_setting, snapshot)
+    };
+    let (had_setting, snapshot) = snapshot;
+    state.client.set_token(None);
+    if let Some(snapshot) = snapshot {
+        let _ = save_settings(&state.paths, &snapshot);
+    }
+    if had_token || had_setting {
+        let _ = app.emit("oauth-expired", ());
+    }
+}
+
+fn oauth_net_error(state: &AppState, app: &tauri::AppHandle, context: &str, err: NetError) -> String {
+    if matches!(err, NetError::TokenRejected) {
+        expire_oauth(state, app);
+        return format!("{context}: {OAUTH_EXPIRED_MESSAGE}");
+    }
+    net_error(context, err)
+}
+
+fn note_net_error(
+    errors: &mut Vec<String>,
+    token_rejected: &mut bool,
+    context: &str,
+    err: NetError,
+) {
+    if matches!(err, NetError::TokenRejected) {
+        *token_rejected = true;
+    }
+    errors.push(net_error(context, err));
 }
 
 fn upgrade_track(track: &mut Track) {
@@ -118,6 +160,20 @@ fn upgrade_playlist(playlist: &mut Playlist) {
     for track in &mut playlist.tracks {
         upgrade_track(track);
     }
+}
+
+/// Home cards only need the cover and metadata; drop the embedded track list so the payload and
+/// the in-memory Home cache stay small.
+fn compact_home_playlist(playlist: &mut Playlist) {
+    upgrade_playlist(playlist);
+    if playlist.artwork_url.is_none() {
+        playlist.artwork_url = playlist
+            .tracks
+            .iter()
+            .find_map(|track| track.artwork_url.clone());
+    }
+    playlist.tracks.clear();
+    playlist.tracks.shrink_to_fit();
 }
 
 fn profile_dto(user: rc_core::User) -> ProfileDto {
@@ -226,14 +282,18 @@ fn store_library_cache(state: &AppState, user_id: u64, dto: &ProfileLibraryDto) 
     let _ = cache.kv_put_json(&library_cache_key(user_id), &payload);
 }
 
-fn fetch_profile_library(client: &SoundCloudClient, user_id: u64) -> Result<ProfileLibraryDto, String> {
+fn fetch_profile_library(
+    client: &SoundCloudClient,
+    user_id: u64,
+) -> Result<(ProfileLibraryDto, bool), String> {
     let uid = UserId(user_id);
     let mut errors: Vec<String> = Vec::new();
+    let mut token_rejected = false;
 
     let mut likes = match client.all_track_likes(uid) {
         Ok(items) => items,
         Err(err) => {
-            errors.push(net_error("Не удалось загрузить Likes", err));
+            note_net_error(&mut errors, &mut token_rejected, "Не удалось загрузить Likes", err);
             Vec::new()
         }
     };
@@ -244,27 +304,32 @@ fn fetch_profile_library(client: &SoundCloudClient, user_id: u64) -> Result<Prof
     let mut own = match client.all_playlists_without_albums(uid) {
         Ok(items) => items,
         Err(err) => {
-            errors.push(net_error("Не удалось загрузить мои плейлисты", err));
+            note_net_error(&mut errors, &mut token_rejected, "Не удалось загрузить мои плейлисты", err);
             Vec::new()
         }
     };
     if client.has_token() {
         match client.all_my_playlists() {
             Ok(mut private) => own.append(&mut private),
-            Err(err) => errors.push(net_error("Не удалось загрузить приватные плейлисты", err)),
+            Err(err) => note_net_error(
+                &mut errors,
+                &mut token_rejected,
+                "Не удалось загрузить приватные плейлисты",
+                err,
+            ),
         }
     }
     let liked = match client.all_liked_playlists(uid) {
         Ok(items) => items,
         Err(err) => {
-            errors.push(net_error("Не удалось загрузить лайкнутые плейлисты", err));
+            note_net_error(&mut errors, &mut token_rejected, "Не удалось загрузить лайкнутые плейлисты", err);
             Vec::new()
         }
     };
     let albums = match client.all_album_playlists(uid) {
         Ok(items) => items,
         Err(err) => {
-            errors.push(net_error("Не удалось загрузить альбомы", err));
+            note_net_error(&mut errors, &mut token_rejected, "Не удалось загрузить альбомы", err);
             Vec::new()
         }
     };
@@ -282,7 +347,7 @@ fn fetch_profile_library(client: &SoundCloudClient, user_id: u64) -> Result<Prof
             .map(profile_dto)
             .collect(),
         Err(err) => {
-            errors.push(net_error("Не удалось загрузить Following", err));
+            note_net_error(&mut errors, &mut token_rejected, "Не удалось загрузить Following", err);
             Vec::new()
         }
     };
@@ -290,17 +355,21 @@ fn fetch_profile_library(client: &SoundCloudClient, user_id: u64) -> Result<Prof
     if likes.is_empty() && playlists.is_empty() && followings.is_empty() && !errors.is_empty() {
         return Err(errors.join("; "));
     }
-    Ok(ProfileLibraryDto {
-        likes,
-        playlists,
-        followings,
-        errors,
-        from_cache: false,
-    })
+    Ok((
+        ProfileLibraryDto {
+            likes,
+            playlists,
+            followings,
+            errors,
+            from_cache: false,
+        },
+        token_rejected,
+    ))
 }
 
 async fn profile_library_inner(
     state: State<'_, AppState>,
+    app: &tauri::AppHandle,
     user_id: u64,
     force: bool,
 ) -> Result<ProfileLibraryDto, String> {
@@ -313,9 +382,21 @@ async fn profile_library_inner(
         }
     }
     let client: Arc<SoundCloudClient> = state.client.clone();
-    let dto = tauri::async_runtime::spawn_blocking(move || fetch_profile_library(&client, user_id))
+    let fetched = tauri::async_runtime::spawn_blocking(move || fetch_profile_library(&client, user_id))
         .await
-        .map_err(|e| format!("Не удалось загрузить библиотеку профиля: {e}"))??;
+        .map_err(|e| format!("Не удалось загрузить библиотеку профиля: {e}"))?;
+    let (dto, token_rejected) = match fetched {
+        Ok(pair) => pair,
+        Err(message) => {
+            if state.client.oauth_token().is_some() && !state.client.has_token() {
+                expire_oauth(&state, app);
+            }
+            return Err(message);
+        }
+    };
+    if token_rejected {
+        expire_oauth(&state, app);
+    }
     store_library_cache(&state, user_id, &dto);
     Ok(dto)
 }
@@ -359,18 +440,20 @@ pub async fn connect_profile(
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_profile_library(
     state: State<'_, AppState>,
+    app: tauri::AppHandle,
     user_id: u64,
 ) -> Result<ProfileLibraryDto, String> {
-    profile_library_inner(state, user_id, false).await
+    profile_library_inner(state, &app, user_id, false).await
 }
 
 /// Same as `get_profile_library` but bypasses the disk cache and refreshes it.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn refresh_profile_library(
     state: State<'_, AppState>,
+    app: tauri::AppHandle,
     user_id: u64,
 ) -> Result<ProfileLibraryDto, String> {
-    profile_library_inner(state, user_id, true).await
+    profile_library_inner(state, &app, user_id, true).await
 }
 
 /// Full playlist with stub tracks hydrated through batched `/tracks?ids=`, cached for 30 min.
@@ -421,6 +504,7 @@ pub async fn get_track_comments(
 #[tauri::command(rename_all = "snake_case")]
 pub async fn post_track_comment(
     state: State<'_, AppState>,
+    app: tauri::AppHandle,
     track_id: u64,
     body: String,
     timestamp_ms: u64,
@@ -438,7 +522,7 @@ pub async fn post_track_comment(
     })
         .await
         .map_err(|e| format!("Не удалось отправить комментарий: {e}"))?
-        .map_err(|e| net_error("Не удалось отправить комментарий", e))
+        .map_err(|e| oauth_net_error(&state, &app, "Не удалось отправить комментарий", e))
 }
 
 /// Download the waveform JSON and return 120 bars in `0..=100`, cached on disk.
@@ -475,12 +559,12 @@ pub async fn get_track_waveform(
 
 /// First page of the authenticated user's `/stream` feed.
 #[tauri::command]
-pub async fn get_feed(state: State<'_, AppState>) -> Result<Vec<Track>, String> {
+pub async fn get_feed(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<Vec<Track>, String> {
     let client = state.client.clone();
     let mut tracks = tauri::async_runtime::spawn_blocking(move || client.get_feed())
         .await
         .map_err(|e| format!("Не удалось загрузить ленту: {e}"))?
-        .map_err(|e| net_error("Не удалось загрузить ленту", e))?;
+        .map_err(|e| oauth_net_error(&state, &app, "Не удалось загрузить ленту", e))?;
     tracks.retain(|t| t.id.0 != 0);
     for track in &mut tracks {
         upgrade_track(track);
@@ -490,12 +574,12 @@ pub async fn get_feed(state: State<'_, AppState>) -> Result<Vec<Track>, String> 
 
 /// Recently played tracks from `/me/play-history/tracks` (OAuth required).
 #[tauri::command]
-pub async fn get_play_history(state: State<'_, AppState>) -> Result<Vec<Track>, String> {
+pub async fn get_play_history(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<Vec<Track>, String> {
     let client = state.client.clone();
     let mut tracks = tauri::async_runtime::spawn_blocking(move || client.get_play_history())
         .await
         .map_err(|e| format!("Не удалось загрузить историю прослушивания: {e}"))?
-        .map_err(|e| net_error("Не удалось загрузить историю прослушивания", e))?;
+        .map_err(|e| oauth_net_error(&state, &app, "Не удалось загрузить историю прослушивания", e))?;
     tracks.retain(|t| t.id.0 != 0);
     for track in &mut tracks {
         upgrade_track(track);
@@ -507,6 +591,7 @@ pub async fn get_play_history(state: State<'_, AppState>) -> Result<Vec<Track>, 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn set_track_like(
     state: State<'_, AppState>,
+    app: tauri::AppHandle,
     user_id: u64,
     track_id: u64,
     liked: bool,
@@ -520,7 +605,7 @@ pub async fn set_track_like(
     })
     .await
     .map_err(|e| format!("Не удалось изменить лайк: {e}"))?
-    .map_err(|e| net_error("Не удалось изменить лайк", e))?;
+    .map_err(|e| oauth_net_error(&state, &app, "Не удалось изменить лайк", e))?;
     if let Some(cache) = state.cache.as_ref() {
         let _ = cache.kv_delete(&library_cache_key(user_id));
     }
@@ -648,9 +733,8 @@ pub async fn get_discover_tracks(state: State<'_, AppState>) -> Result<Vec<Track
             }
         };
 
-        match client.chart_trending(DISCOVER_LIMIT as u32) {
-            Ok(chart) => push_unique(&mut out, chart),
-            Err(_) => {}
+        if let Ok(chart) = client.chart_trending(DISCOVER_LIMIT as u32) {
+            push_unique(&mut out, chart);
         }
         for query in ["popular", "electronic", "chill", "lo-fi"] {
             if out.len() >= 24 {
@@ -700,7 +784,7 @@ pub async fn get_home_data(
         let mut seen_tracks: HashSet<u64> = HashSet::new();
         let mut seen_playlists: HashSet<u64> = HashSet::new();
 
-        if let Ok(chart) = client.chart_trending(48) {
+        if let Ok(chart) = client.chart_trending(32) {
             for track in chart {
                 if track.id.0 != 0
                     && track.access != TrackAccess::Unavailable
@@ -709,13 +793,13 @@ pub async fn get_home_data(
                     trending.push(track);
                 }
             }
-            trending.truncate(36);
+            trending.truncate(24);
         }
         for query in ["electronic", "chill", "hip-hop", "synthwave"] {
-            if recommendations.len() >= 36 {
+            if recommendations.len() >= 24 {
                 break;
             }
-            if let Ok(page) = client.search_tracks(query, 16, None) {
+            if let Ok(page) = client.search_tracks(query, 12, None) {
                 for track in page.items {
                     if track.id.0 != 0
                         && track.access != TrackAccess::Unavailable
@@ -726,7 +810,7 @@ pub async fn get_home_data(
                 }
             }
         }
-        recommendations.truncate(36);
+        recommendations.truncate(24);
 
         let mut push_playlist = |out: &mut Vec<Playlist>, playlist: Playlist| {
             if playlist.id.0 == 0 || !seen_playlists.insert(playlist.id.0) {
@@ -735,27 +819,27 @@ pub async fn get_home_data(
             out.push(playlist);
         };
         for query in ["mix", "chill mix", "phonk mix"] {
-            if mixes.len() >= 18 {
+            if mixes.len() >= 12 {
                 break;
             }
-            if let Ok(page) = client.search_playlists(query, 8) {
+            if let Ok(page) = client.search_playlists(query, 6) {
                 for playlist in page.items {
                     push_playlist(&mut mixes, playlist);
                 }
             }
         }
         for query in ["playlist", "electronic", "lo-fi"] {
-            if playlists.len() >= 18 {
+            if playlists.len() >= 12 {
                 break;
             }
-            if let Ok(page) = client.search_playlists(query, 8) {
+            if let Ok(page) = client.search_playlists(query, 6) {
                 for playlist in page.items {
                     push_playlist(&mut playlists, playlist);
                 }
             }
         }
-        mixes.truncate(18);
-        playlists.truncate(18);
+        mixes.truncate(12);
+        playlists.truncate(12);
 
         HomeDataDto {
             trending,
@@ -782,10 +866,10 @@ pub async fn get_home_data(
         upgrade_track(track);
     }
     for playlist in &mut data.mixes {
-        upgrade_playlist(playlist);
+        compact_home_playlist(playlist);
     }
     for playlist in &mut data.playlists {
-        upgrade_playlist(playlist);
+        compact_home_playlist(playlist);
     }
     *state.home.lock() = Some(data.clone());
     Ok(data)

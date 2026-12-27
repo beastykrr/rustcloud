@@ -4,16 +4,3 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Sandboxed WASM plugin host with fuel metering, memory limits and built-in plugins"
-
-[dependencies]
-rc-core.workspace = true
-wasmi.workspace = true
-wat.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-ureq.workspace = true
-parking_lot.workspace = true
-thiserror.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true

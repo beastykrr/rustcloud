@@ -19,6 +19,8 @@ export const api = {
   searchTracks: (query: string) => invoke<Track[]>('search_tracks', { query }),
 
   playTrack: (track: Track) => invoke<void>('play_track', { track }),
+  playTrackAt: (track: Track, startMs: number) =>
+    invoke<void>('play_track_at', { track, start_ms: Math.max(0, Math.round(startMs)) }),
   playContext: (tracks: Track[], startIndex: number) =>
     invoke<void>('play_context', { tracks, start_index: Math.max(0, Math.round(startIndex)) }),
   enqueueTrack: (track: Track) => invoke<void>('enqueue_track', { track }),

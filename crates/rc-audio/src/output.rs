@@ -219,7 +219,7 @@ pub fn list_output_devices() -> Vec<DeviceInfo> {
         }
     }
     // Put the default device first.
-    out.sort_by(|a, b| b.is_default.cmp(&a.is_default));
+    out.sort_by_key(|a| std::cmp::Reverse(a.is_default));
     out
 }
 
@@ -629,7 +629,7 @@ mod tests {
         // Gapless boundary: position zero until the queued frames are consumed.
         a.reset_clock();
         let e = a.ring.advance_epoch();
-        for i in 0..480 {
+        for _ in 0..480 {
             assert!(a.ring.push(0.01, 0.01, e));
         }
         a.mark_track_boundary();

@@ -239,7 +239,7 @@ impl SmoothedParam {
     }
 
     #[inline]
-    pub fn next(&mut self) -> f32 {
+    pub fn next_sample(&mut self) -> f32 {
         if self.remaining > 0 {
             self.remaining -= 1;
             if self.remaining == 0 {
@@ -648,10 +648,10 @@ impl Processor {
     /// Process one stereo frame. All parameter smoothing advances here.
     #[inline]
     pub fn process_frame(&mut self, l: f32, r: f32) -> (f32, f32) {
-        let t = self.transport.next();
-        let vol = self.volume.next() * self.preamp.next() * self.normalize.next();
-        let resume = self.resume.next();
-        let eq_mix = self.eq_mix.next();
+        let t = self.transport.next_sample();
+        let vol = self.volume.next_sample() * self.preamp.next_sample() * self.normalize.next_sample();
+        let resume = self.resume.next_sample();
+        let eq_mix = self.eq_mix.next_sample();
 
         let l = sanitize_sample(l) * vol;
         let r = sanitize_sample(r) * vol;
@@ -727,19 +727,19 @@ mod tests {
         p.set_target(1.0, 100);
         let mut last = 0.0;
         for _ in 0..100 {
-            let v = p.next();
+            let v = p.next_sample();
             assert!(v >= last);
             last = v;
         }
         assert!((last - 1.0).abs() < 1e-6);
         assert!(p.is_settled());
-        assert_eq!(p.next(), 1.0);
+        assert_eq!(p.next_sample(), 1.0);
         // Retarget mid-ramp continues from the current value without a jump.
         p.set_target(0.0, 50);
-        let first = p.next();
+        let first = p.next_sample();
         assert!(first < 1.0 && (1.0 - first) < 0.05);
         for _ in 0..60 {
-            p.next();
+            p.next_sample();
         }
         assert_eq!(p.current(), 0.0);
     }

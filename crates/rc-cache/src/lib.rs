@@ -602,7 +602,7 @@ mod tests {
         assert!(stats.bytes <= 15);
         assert_eq!(stats.blobs, 1);
         // Oversized payload is rejected, existing cache untouched.
-        assert!(matches!(cache.put_blob("cover", "huge", &vec![0u8; 100]), Err(CacheError::TooLarge(_))));
+        assert!(matches!(cache.put_blob("cover", "huge", &[0u8; 100]), Err(CacheError::TooLarge(_))));
         assert!(cache.get_blob("cover", "a").is_some());
     }
 

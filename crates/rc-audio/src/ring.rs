@@ -433,9 +433,8 @@ mod tests {
         let r_prod = Arc::clone(&ring);
         let stop_prod = Arc::clone(&stop);
         let producer = thread::spawn(move || {
-            let mut epoch = r_prod.epoch();
             for round in 0..200u32 {
-                epoch = r_prod.advance_epoch();
+                let epoch = r_prod.advance_epoch();
                 let mut sent = 0;
                 let mut attempts = 0;
                 while sent < 50 && attempts < 2000 {
@@ -455,7 +454,7 @@ mod tests {
             let mut total = 0usize;
             while !stop_cons.load(Ordering::Acquire) || !r_cons.is_empty() {
                 while let Some((l, r)) = r_cons.pop() {
-                    assert!(l >= 0.0 && l < 200.0 + 1.0);
+                    assert!((0.0..=200.0).contains(&l));
                     assert!(r.is_finite());
                     total += 1;
                 }

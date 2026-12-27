@@ -625,6 +625,33 @@ select:focus-visible,
   border-radius: 14px;
 }
 
+.oauth-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  width: 100%;
+  max-width: 1240px;
+  margin: 0 auto 12px;
+  padding: 10px 14px;
+  background: var(--sc-sheet);
+  border: 1px solid var(--sc-accent);
+  border-radius: 12px;
+  font-size: 13px;
+}
+
+.oauth-banner-text {
+  color: var(--sc-text);
+  line-height: 1.4;
+}
+
+.oauth-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 .view {
   min-height: 0;
 }

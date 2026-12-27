@@ -123,9 +123,7 @@ impl SpectrumAnalyzer {
     /// Clear all state (e.g. when playback stops).
     pub fn reset(&mut self) {
         self.pending.clear();
-        for v in &mut self.levels {
-            *v = 0.0;
-        }
+        self.levels.fill(0.0);
     }
 
     /// Feed time-domain mono samples. Computes one FFT per full window of accumulated input;
@@ -177,8 +175,8 @@ impl SpectrumAnalyzer {
         for b in 0..self.levels.len() {
             let (lo, hi) = self.edges[b];
             let mut peak = 0.0f32;
-            for bin in lo..hi.min(half) {
-                let m = self.buf[bin].norm_sqr();
+            for bin in &self.buf[lo..hi.min(half)] {
+                let m = bin.norm_sqr();
                 if m > peak {
                     peak = m;
                 }

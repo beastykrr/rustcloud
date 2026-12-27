@@ -107,12 +107,16 @@ export default function App() {
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [profileBusy, setProfileBusy] = useState(false);
   const [accountStatus, setAccountStatus] = useState<AccountStatus | null>(null);
+  const [oauthExpired, setOauthExpired] = useState(false);
 
   const [library, setLibrary] = useState<ProfileLibrary | null>(null);
   const [libraryLoading, setLibraryLoading] = useState(false);
   const [homeData, setHomeData] = useState<HomeData | null>(null);
   const [homeDataLoading, setHomeDataLoading] = useState(false);
   const [homeDataError, setHomeDataError] = useState<string | null>(null);
+  const [discoverTracks, setDiscoverTracks] = useState<Track[]>([]);
+  const [discoverLoading, setDiscoverLoading] = useState(false);
+  const [windowVisible, setWindowVisible] = useState(true);
 
   const [feed, setFeed] = useState<Track[]>([]);
   const [feedLoading, setFeedLoading] = useState(false);
@@ -340,9 +344,56 @@ export default function App() {
     [pushToast],
   );
 
+  const discoverSeq = useRef(0);
+  const loadDiscover = useCallback(async () => {
+    const seq = ++discoverSeq.current;
+    setDiscoverLoading(true);
+    try {
+      const tracks = await api.getDiscoverTracks();
+      if (discoverSeq.current !== seq) return;
+      setDiscoverTracks(tracks);
+    } catch (err) {
+      if (discoverSeq.current !== seq) return;
+      pushToast('error', errText(err));
+    } finally {
+      if (discoverSeq.current === seq) setDiscoverLoading(false);
+    }
+  }, [pushToast]);
+
+  // Home payloads are kept only while the Home tab is active and the window is shown.
+  const homeTab = nav.view.name === 'home';
+  const homeActive = homeTab && windowVisible;
   useEffect(() => {
-    void loadHomeData();
-  }, [loadHomeData]);
+    if (!homeTab) {
+      setHomeData(null);
+      setHomeDataError(null);
+      setHomeDataLoading(false);
+      setHomeResults(null);
+      setHomeError(null);
+      setHomeLoading(false);
+      setHomeLabel(null);
+      setHomeQuery(null);
+    }
+  }, [homeTab]);
+  useEffect(() => {
+    if (!homeActive) return;
+    if (!homeData) void loadHomeData();
+  }, [homeActive, homeData, loadHomeData]);
+
+  // Discover tracks back the Library cover grid; drop them when the tab is left or hidden.
+  const libraryTab = nav.view.name === 'library';
+  const libraryActive = libraryTab && windowVisible;
+  useEffect(() => {
+    if (!libraryTab) {
+      discoverSeq.current += 1;
+      setDiscoverTracks([]);
+      setDiscoverLoading(false);
+    }
+  }, [libraryTab]);
+  useEffect(() => {
+    if (!libraryActive) return;
+    if (discoverTracks.length === 0) void loadDiscover();
+  }, [libraryActive, discoverTracks.length, loadDiscover]);
 
   // ---- boot: load persisted state -------------------------------------------------------
   useEffect(() => {
@@ -369,6 +420,30 @@ export default function App() {
       .catch(() => {});
     return () => {
       cancelled = true;
+    };
+  }, [pushToast]);
+
+  // Backend reports a token rejected by SoundCloud (401); drop the dead token state and show a
+  // persistent notice instead of letting feed/library requests retry it in a loop.
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    listen('oauth-expired', () => {
+      setOauthExpired(true);
+      setAccountStatus((prev) => (prev ? { ...prev, connected: false } : prev));
+      setFeed([]);
+      setFeedError(null);
+      setFeedLoading(false);
+      pushToast('error', 'OAuth-токен SoundCloud истёк — войдите заново');
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
     };
   }, [pushToast]);
 
@@ -445,8 +520,7 @@ export default function App() {
   const queueCount = snapshot?.queue_len ?? 0;
   const queueRev = snapshot?.queue_rev ?? 0;
   const currentTrack = snapshot?.current_track ?? null;
-  const discover = useMemo(() => homeData?.trending ?? [], [homeData]);
-  const discoverLoading = homeDataLoading;
+  const discover = discoverTracks;
   const playing = snapshot?.playing ?? false;
   const eqEnabled = snapshot?.eq_enabled ?? false;
   const activeTrackId = currentTrack?.id ?? null;
@@ -649,7 +723,9 @@ export default function App() {
     let disposed = false;
     let unlisten: (() => void) | null = null;
     listen<boolean>('window-visibility', (event) => {
-      if (!event.payload) {
+      const visible = event.payload;
+      setWindowVisible(visible);
+      if (!visible) {
         setResults([]);
         setSearchError(null);
         setSearching(false);
@@ -658,9 +734,13 @@ export default function App() {
         setHomeLoading(false);
         setHomeError(null);
         setHomeData(null);
+        setHomeDataError(null);
+        setHomeDataLoading(false);
+        discoverSeq.current += 1;
+        setDiscoverTracks([]);
+        setDiscoverLoading(false);
         return;
       }
-      if (!homeData) void loadHomeData();
       if (nav.view.name === 'search' && searchedQuery) void runSearch(searchedQuery);
       if (nav.view.name === 'home' && homeQuery) void selectHome(homeQuery, homeLabel);
     })
@@ -673,7 +753,7 @@ export default function App() {
       disposed = true;
       if (unlisten) unlisten();
     };
-  }, [nav.view, searchedQuery, homeQuery, homeLabel, homeData, loadHomeData, runSearch, selectHome]);
+  }, [nav.view, searchedQuery, homeQuery, homeLabel, runSearch, selectHome]);
 
   // ---- playlist -------------------------------------------------------------------------
   const playlistViewId = nav.view.name === 'playlist' ? nav.view.id : null;
@@ -728,6 +808,7 @@ export default function App() {
       try {
         const status = await api.loginOauth(token);
         setAccountStatus(status);
+        setOauthExpired(false);
         if (status.username && status.user_id) {
           setProfile({ username: status.username, user_id: status.user_id, avatar_url: status.avatar_url });
           void loadLibrary(status.user_id, true);
@@ -749,6 +830,7 @@ export default function App() {
     try {
       const status = await api.logoutOauth();
       setAccountStatus(status);
+      setOauthExpired(false);
       setFeed([]);
       setFeedError(null);
       pushToast('info', 'OAuth-токен удалён');
@@ -1037,7 +1119,7 @@ export default function App() {
     if (view.name === 'library') {
       if (profile) void loadLibrary(profile.user_id, true);
       void refreshHistory();
-      if (!homeData) void loadHomeData();
+      if (discoverTracks.length === 0) void loadDiscover();
       return;
     }
     if (view.name === 'feed') {
@@ -1065,7 +1147,8 @@ export default function App() {
     profile,
     loadLibrary,
     refreshHistory,
-    homeData,
+    discoverTracks.length,
+    loadDiscover,
     loadHomeData,
     homeQuery,
     homeLabel,
@@ -1106,10 +1189,7 @@ export default function App() {
         return;
       }
       try {
-        await api.playTrack(track);
-        // Give the player a moment to switch streams before applying the seek position.
-        await new Promise((resolve) => window.setTimeout(resolve, 200));
-        await api.seek(target);
+        await api.playTrackAt(track, target);
         window.setTimeout(() => void refreshHistory(), 700);
       } catch (err) {
         pushToast('error', errText(err));
@@ -1146,6 +1226,21 @@ export default function App() {
       />
 
       <main className="app-main">
+        {oauthExpired && (
+          <div className="oauth-banner" role="alert">
+            <span className="oauth-banner-text">
+              OAuth-токен SoundCloud истёк или отклонён. Поиск и воспроизведение работают без входа.
+            </span>
+            <div className="oauth-banner-actions">
+              <button type="button" className="btn primary" onClick={() => setProfileModalOpen(true)}>
+                Войти заново
+              </button>
+              <button type="button" className="btn" onClick={() => setOauthExpired(false)}>
+                Скрыть
+              </button>
+            </div>
+          </div>
+        )}
         <div className="sheet">
           {nav.view.name === 'library' && (
             <LibraryView

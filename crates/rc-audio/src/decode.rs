@@ -366,7 +366,7 @@ mod tests {
         let rate = 22_050;
         let frames = tone(rate, 330.0, 4410, 0.5);
         let bytes = wav_bytes(rate, 2, &frames);
-        let mut dec = StreamDecoder::open(Box::new(Cursor::new(bytes)), Some("wav")).unwrap();
+        let dec = StreamDecoder::open(Box::new(Cursor::new(bytes)), Some("wav")).unwrap();
         assert_eq!(dec.sample_rate(), rate);
         assert_eq!(dec.source_channels(), 2);
         let (all, sr) = dec.decode_all().unwrap();
@@ -384,7 +384,7 @@ mod tests {
         let rate = 16_000;
         let frames = tone(rate, 220.0, 1600, 0.4);
         let bytes = wav_bytes(rate, 1, &frames);
-        let mut dec = StreamDecoder::open(Box::new(Cursor::new(bytes)), None).unwrap();
+        let dec = StreamDecoder::open(Box::new(Cursor::new(bytes)), None).unwrap();
         assert_eq!(dec.source_channels(), 1);
         let (all, _) = dec.decode_all().unwrap();
         assert_eq!(all.len() % 2, 0);
@@ -430,7 +430,7 @@ mod tests {
         let rate = 16_000;
         let full = wav_bytes(rate, 2, &tone(rate, 300.0, 8000, 0.5));
         let truncated = full[..full.len() / 2 + 7].to_vec();
-        let mut dec = StreamDecoder::open(Box::new(Cursor::new(truncated)), Some("wav")).unwrap();
+        let dec = StreamDecoder::open(Box::new(Cursor::new(truncated)), Some("wav")).unwrap();
         // Either clean EOF or an error is acceptable; it must not panic and must stay finite.
         match dec.decode_all() {
             Ok((all, _)) => assert!(all.iter().all(|s| s.is_finite())),
