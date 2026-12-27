@@ -362,7 +362,11 @@ pub struct SoundCloudClient {
 impl SoundCloudClient {
     /// `cache_dir` is where the discovered `client_id` is cached between launches.
     pub fn new(cache_dir: Option<&Path>) -> Self {
+        use ureq::tls::{TlsConfig, TlsProvider};
+        // The workspace builds `ureq` without its default rustls feature and with `native-tls`;
+        // the agent must explicitly select that provider or every https:// call fails.
         let config = ureq::Agent::config_builder()
+            .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).build())
             .timeout_global(Some(Duration::from_secs(30)))
             .timeout_connect(Some(Duration::from_secs(10)))
             .build();
