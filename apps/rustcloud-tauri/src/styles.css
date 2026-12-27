@@ -934,6 +934,32 @@ select:focus-visible,
   color: var(--sc-on-accent);
 }
 
+.cover-next {
+  position: absolute;
+  top: 36px;
+  right: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: #141317;
+  color: #ffffff;
+  opacity: 0;
+  transition: opacity 0.14s ease, background-color 0.14s;
+}
+
+.cover-card-art:hover .cover-next,
+.cover-card-art:focus-within .cover-next {
+  opacity: 1;
+}
+
+.cover-next:hover {
+  background: var(--sc-accent);
+  color: var(--sc-on-accent);
+}
+
 .cover-title {
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -1130,6 +1156,19 @@ select:focus-visible,
 
 .home-filters {
   margin-bottom: 20px;
+}
+
+.home-station-label {
+  margin: 0 0 7px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--sc-text-dim);
+}
+
+.home-section {
+  margin-top: 24px;
 }
 
 .chip-row {
@@ -2628,6 +2667,24 @@ select:focus-visible,
   overflow-y: auto;
 }
 
+.queue-inner {
+  position: relative;
+  width: 100%;
+}
+
+.queue-item.virtual {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 52px;
+  box-sizing: border-box;
+}
+
+.queue-placeholder {
+  cursor: default;
+  pointer-events: none;
+}
+
 .queue-empty {
   display: flex;
   flex-direction: column;
@@ -2959,6 +3016,7 @@ select:focus-visible,
 }
 
 [data-base-mode='light'] .cover-enqueue,
+[data-base-mode='light'] .cover-next,
 [data-base-mode='light'] .playlist-count-badge {
   background: rgba(0, 0, 0, 0.68);
   color: #ffffff;

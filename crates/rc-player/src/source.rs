@@ -306,6 +306,56 @@ impl StreamFeeder {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Unplayable placeholder source
+// ---------------------------------------------------------------------------------------------
+
+/// A source that immediately reports [`SourceError::Unavailable`].
+///
+/// Used to keep queue indices aligned with the UI list when a track cannot be streamed (DRM,
+/// Go+, region lock). The coordinator treats the failure as skippable and advances to the next
+/// entry, with a fuse after three consecutive failures.
+#[derive(Debug, Clone)]
+pub struct UnavailableSource {
+    id: u64,
+    label: String,
+    duration_ms: u64,
+    reason: String,
+}
+
+impl UnavailableSource {
+    pub fn new(label: impl Into<String>, reason: impl Into<String>, duration_ms: u64) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            label: label.into(),
+            duration_ms,
+            reason: reason.into(),
+        }
+    }
+}
+
+impl StreamSource for UnavailableSource {
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+
+    fn duration_ms(&self) -> u64 {
+        self.duration_ms
+    }
+
+    fn open_at(&self, _start_ms: u64, abort: &AbortHandle) -> Result<OpenedStream, SourceError> {
+        if abort.is_aborted() {
+            return Err(SourceError::Aborted);
+        }
+        Err(SourceError::Unavailable(self.reason.clone()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

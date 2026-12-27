@@ -20,6 +20,10 @@ rc-audio = { workspace = true }
 rc-player = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = "0.39"
+windows-core = "0.62"
+
 [features]
 # Production builds must serve the embedded frontend from `dist/` instead of
 # connecting to `devUrl` (localhost). `tauri`'s build script sets `dev = !custom-protocol`.

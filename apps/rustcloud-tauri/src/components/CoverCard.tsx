@@ -1,15 +1,16 @@
 import type { Track } from '../types';
 import { formatCount } from '../format';
 import { Artwork } from './Artwork';
-import { CommentIcon, PauseIcon, PlayIcon, PlusIcon } from './Icons';
+import { CommentIcon, NextIcon, PauseIcon, PlayIcon, PlusIcon } from './Icons';
 
 interface CoverCardProps {
   track: Track;
   active: boolean;
   playing: boolean;
-  onPlay: (track: Track) => void;
+  onPlay: () => void;
   onTogglePause: () => void;
   onEnqueue: (track: Track) => void;
+  onPlayNext: (track: Track) => void;
   onOpenTrack?: (track: Track) => void;
 }
 
@@ -20,11 +21,12 @@ export function CoverCard({
   onPlay,
   onTogglePause,
   onEnqueue,
+  onPlayNext,
   onOpenTrack,
 }: CoverCardProps) {
   const handlePlay = () => {
     if (active) onTogglePause();
-    else onPlay(track);
+    else onPlay();
   };
 
   return (
@@ -60,6 +62,18 @@ export function CoverCard({
           }}
         >
           <PlusIcon size={13} />
+        </button>
+        <button
+          type="button"
+          className="cover-next"
+          title="Играть следующим"
+          aria-label={`Играть «${track.title}» следующим`}
+          onClick={(event) => {
+            event.stopPropagation();
+            onPlayNext(track);
+          }}
+        >
+          <NextIcon size={13} />
         </button>
         {onOpenTrack && (
           <button

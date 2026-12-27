@@ -1,4 +1,4 @@
-import type { Playlist, Track } from '../types';
+import type { PlayContext, Playlist, Track } from '../types';
 import { clamp, formatDuration } from '../format';
 import { Artwork } from './Artwork';
 import { TrackRow } from './SearchView';
@@ -14,7 +14,7 @@ interface PlaylistViewProps {
   durationMs: number;
   onRetry: () => void;
   onPlayAll: (tracks: Track[]) => void;
-  onPlay: (track: Track) => void;
+  onPlayContext: PlayContext;
   onTogglePause: () => void;
   onSeek: (ms: number) => void;
   onEnqueue: (track: Track) => void;
@@ -32,7 +32,7 @@ export function PlaylistView({
   durationMs,
   onRetry,
   onPlayAll,
-  onPlay,
+  onPlayContext,
   onTogglePause,
   onSeek,
   onEnqueue,
@@ -114,17 +114,19 @@ export function PlaylistView({
         </div>
       ) : (
         <div className="track-list">
-          {tracks.map((track) => {
+          {tracks.map((track, index) => {
             const active = activeTrackId === track.id;
             return (
               <TrackRow
                 key={track.id}
                 track={track}
+                list={tracks}
+                index={index}
                 active={active}
                 playing={playing}
                 progress={active ? progress : 0}
                 durationMs={active && activeDuration > 0 ? activeDuration : track.duration_ms}
-                onPlay={onPlay}
+                onPlayContext={onPlayContext}
                 onTogglePause={onTogglePause}
                 onSeek={onSeek}
                 onEnqueue={onEnqueue}

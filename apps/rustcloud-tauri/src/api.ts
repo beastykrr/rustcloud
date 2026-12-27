@@ -5,9 +5,11 @@ import type {
   Comment,
   CommentsPage,
   HistoryEntry,
+  HomeData,
   Playlist,
   ProfileInfo,
   ProfileLibrary,
+  QueuePage,
   RepeatMode,
   Snapshot,
   Track,
@@ -17,8 +19,11 @@ export const api = {
   searchTracks: (query: string) => invoke<Track[]>('search_tracks', { query }),
 
   playTrack: (track: Track) => invoke<void>('play_track', { track }),
+  playContext: (tracks: Track[], startIndex: number) =>
+    invoke<void>('play_context', { tracks, start_index: Math.max(0, Math.round(startIndex)) }),
   enqueueTrack: (track: Track) => invoke<void>('enqueue_track', { track }),
   playNext: (track: Track) => invoke<void>('play_next', { track }),
+  getQueue: (offset: number, limit: number) => invoke<QueuePage>('get_queue', { offset, limit }),
 
   togglePause: () => invoke<void>('player_toggle_pause'),
   next: () => invoke<void>('player_next'),
@@ -85,6 +90,7 @@ export const api = {
   openScSettings: () => invoke<void>('open_sc_settings'),
 
   getDiscoverTracks: () => invoke<Track[]>('get_discover_tracks'),
+  getHomeData: (force = false) => invoke<HomeData>('get_home_data', { force }),
   extractArtworkColor: (url: string) =>
     invoke<[number, number, number]>('extract_artwork_color', { url }),
 

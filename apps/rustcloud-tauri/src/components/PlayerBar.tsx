@@ -65,7 +65,7 @@ export function PlayerBar({
 }: PlayerBarProps) {
   const shuffle = snapshot?.shuffle ?? false;
   const repeat = snapshot?.repeat ?? 'off';
-  const queueCount = snapshot?.queue_tracks.length ?? 0;
+  const queueCount = snapshot?.queue_len ?? 0;
   const durationMs = snapshot?.duration_ms || currentTrack?.duration_ms || 0;
   const positionMs = snapshot?.position_ms ?? 0;
 

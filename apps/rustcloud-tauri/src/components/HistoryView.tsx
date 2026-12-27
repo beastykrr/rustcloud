@@ -1,4 +1,4 @@
-import type { HistoryEntry, Track } from '../types';
+import type { HistoryEntry, PlayContext, Track } from '../types';
 import { formatCount, formatDuration, formatPlayedAt } from '../format';
 import { Artwork } from './Artwork';
 import { CommentIcon, MusicNoteIcon, NextIcon, PauseIcon, PlayCountIcon, PlayIcon, PlusIcon } from './Icons';
@@ -8,7 +8,7 @@ interface HistoryViewProps {
   entries: HistoryEntry[];
   activeTrackId: number | null;
   playing: boolean;
-  onPlay: (track: Track) => void;
+  onPlayContext: PlayContext;
   onTogglePause: () => void;
   onEnqueue: (track: Track) => void;
   onPlayNext: (track: Track) => void;
@@ -21,13 +21,14 @@ export function HistoryView({
   entries,
   activeTrackId,
   playing,
-  onPlay,
+  onPlayContext,
   onTogglePause,
   onEnqueue,
   onPlayNext,
   onOpenTrack,
   onClear,
 }: HistoryViewProps) {
+  const historyTracks = entries.map((entry) => entry.track);
   return (
     <div className={embedded ? 'history-embedded' : 'view'}>
       <div className="history-head">
@@ -57,7 +58,7 @@ export function HistoryView({
         </div>
       ) : (
         <div className="history-list">
-          {entries.map((entry) => {
+          {entries.map((entry, index) => {
             const { track } = entry;
             const active = activeTrackId === track.id;
             return (
@@ -68,13 +69,13 @@ export function HistoryView({
                 tabIndex={0}
                 onClick={() => {
                   if (active) onTogglePause();
-                  else onPlay(track);
+                  else onPlayContext(historyTracks, index);
                 }}
                 onKeyDown={(event) => {
                   if (event.key === 'Enter' || event.key === ' ') {
                     event.preventDefault();
                     if (active) onTogglePause();
-                    else onPlay(track);
+                    else onPlayContext(historyTracks, index);
                   }
                 }}
               >
@@ -87,7 +88,7 @@ export function HistoryView({
                   onClick={(event) => {
                     event.stopPropagation();
                     if (active) onTogglePause();
-                    else onPlay(track);
+                    else onPlayContext(historyTracks, index);
                   }}
                 >
                   {active && playing ? <PauseIcon size={13} /> : <PlayIcon size={12} />}

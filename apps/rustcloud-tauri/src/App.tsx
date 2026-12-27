@@ -7,6 +7,7 @@ import type {
   AppState,
   AppView,
   HistoryEntry,
+  HomeData,
   LibrarySub,
   NavTab,
   PersistedProfile,
@@ -109,8 +110,9 @@ export default function App() {
 
   const [library, setLibrary] = useState<ProfileLibrary | null>(null);
   const [libraryLoading, setLibraryLoading] = useState(false);
-  const [discover, setDiscover] = useState<Track[]>([]);
-  const [discoverLoading, setDiscoverLoading] = useState(false);
+  const [homeData, setHomeData] = useState<HomeData | null>(null);
+  const [homeDataLoading, setHomeDataLoading] = useState(false);
+  const [homeDataError, setHomeDataError] = useState<string | null>(null);
 
   const [feed, setFeed] = useState<Track[]>([]);
   const [feedLoading, setFeedLoading] = useState(false);
@@ -272,7 +274,7 @@ export default function App() {
   }, [refreshHistory]);
 
   // Refresh history shortly after the playing track changes (recorded by the backend observer).
-  const currentTrackIdForHistory = snapshot?.current ?? null;
+  const currentTrackIdForHistory = snapshot?.queue_index ?? null;
   useEffect(() => {
     if (currentTrackIdForHistory === null) return;
     const timer = window.setTimeout(() => void refreshHistory(), 900);
@@ -316,21 +318,31 @@ export default function App() {
     [pushToast],
   );
 
-  const loadDiscover = useCallback(async () => {
-    setDiscoverLoading(true);
-    try {
-      const tracks = await api.getDiscoverTracks();
-      setDiscover(tracks);
-    } catch (err) {
-      pushToast('error', errText(err));
-    } finally {
-      setDiscoverLoading(false);
-    }
-  }, [pushToast]);
+  const homeDataSeq = useRef(0);
+  const loadHomeData = useCallback(
+    async (force = false) => {
+      const seq = ++homeDataSeq.current;
+      setHomeDataLoading(true);
+      setHomeDataError(null);
+      try {
+        const data = await api.getHomeData(force);
+        if (homeDataSeq.current !== seq) return;
+        setHomeData(data);
+      } catch (err) {
+        if (homeDataSeq.current !== seq) return;
+        const message = errText(err);
+        setHomeDataError(message);
+        pushToast('error', message);
+      } finally {
+        if (homeDataSeq.current === seq) setHomeDataLoading(false);
+      }
+    },
+    [pushToast],
+  );
 
   useEffect(() => {
-    void loadDiscover();
-  }, [loadDiscover]);
+    void loadHomeData();
+  }, [loadHomeData]);
 
   // ---- boot: load persisted state -------------------------------------------------------
   useEffect(() => {
@@ -429,9 +441,12 @@ export default function App() {
     applyMaterialTheme(seed, theme.baseMode, theme.tintStrength);
   }, [theme.baseMode, theme.seedColor, theme.tintStrength, theme.dynamicCover, extractedColor]);
 
-  const currentIndex = snapshot?.current ?? null;
-  const queueTracks = snapshot?.queue_tracks ?? [];
-  const currentTrack = currentIndex !== null ? queueTracks[currentIndex] ?? null : null;
+  const currentIndex = snapshot?.queue_index ?? null;
+  const queueCount = snapshot?.queue_len ?? 0;
+  const queueRev = snapshot?.queue_rev ?? 0;
+  const currentTrack = snapshot?.current_track ?? null;
+  const discover = useMemo(() => homeData?.trending ?? [], [homeData]);
+  const discoverLoading = homeDataLoading;
   const playing = snapshot?.playing ?? false;
   const eqEnabled = snapshot?.eq_enabled ?? false;
   const activeTrackId = currentTrack?.id ?? null;
@@ -604,7 +619,7 @@ export default function App() {
         setHomeQuery(null);
         setHomeError(null);
         setHomeLoading(false);
-        if (discover.length === 0) void loadDiscover();
+        if (!homeData) void loadHomeData();
         return;
       }
       setHomeLabel(label);
@@ -625,8 +640,40 @@ export default function App() {
         if (homeSeq.current === seq) setHomeLoading(false);
       }
     },
-    [discover.length, loadDiscover, pushToast],
+    [homeData, loadHomeData, pushToast],
   );
+
+  // Tray hide: drop temporary UI buffers (search results, home search, track/comments panel)
+  // so WebView2 can reclaim the JS heap; restore the active view when shown again.
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    listen<boolean>('window-visibility', (event) => {
+      if (!event.payload) {
+        setResults([]);
+        setSearchError(null);
+        setSearching(false);
+        setPanelTrack(null);
+        setHomeResults(null);
+        setHomeLoading(false);
+        setHomeError(null);
+        setHomeData(null);
+        return;
+      }
+      if (!homeData) void loadHomeData();
+      if (nav.view.name === 'search' && searchedQuery) void runSearch(searchedQuery);
+      if (nav.view.name === 'home' && homeQuery) void selectHome(homeQuery, homeLabel);
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, [nav.view, searchedQuery, homeQuery, homeLabel, homeData, loadHomeData, runSearch, selectHome]);
 
   // ---- playlist -------------------------------------------------------------------------
   const playlistViewId = nav.view.name === 'playlist' ? nav.view.id : null;
@@ -758,60 +805,43 @@ export default function App() {
     [pushToast, refreshHistory],
   );
 
-  const startPlaylist = useCallback(
-    async (tracks: Track[], shuffled: boolean) => {
-      const playable = tracks.filter(
-        (track) =>
-          track.id > 0 &&
-          track.streamable &&
-          track.access !== 'unavailable' &&
-          track.access !== 'drm_protected',
-      );
-      if (playable.length === 0) {
-        pushToast('error', 'В плейлисте нет доступных для воспроизведения треков');
+  // Context playback: the backend replaces the queue with the whole list and plays `startIndex`
+  // (with shuffle on, the selected track stays first and the rest is shuffled server-side).
+  const playContextAt = useCallback(
+    async (tracks: Track[], startIndex: number, options?: { shuffled?: boolean; notify?: boolean }) => {
+      if (tracks.length === 0) {
+        pushToast('error', 'Нет треков для воспроизведения');
         return;
       }
-      if (shuffled) {
-        for (let i = playable.length - 1; i > 0; i -= 1) {
-          const j = Math.floor(Math.random() * (i + 1));
-          [playable[i], playable[j]] = [playable[j], playable[i]];
-        }
-      }
-      const first = playable[0];
-      const rest = playable.slice(1, 60);
+      const index = Math.max(0, Math.min(tracks.length - 1, Math.floor(startIndex)));
       try {
-        await api.playTrack(first);
+        if (options?.shuffled) await api.setShuffle(true);
+        await api.playContext(tracks, index);
+        window.setTimeout(() => void refreshHistory(), 700);
+        if (options?.notify) {
+          const chosen = tracks[index];
+          pushToast('info', `${options.shuffled ? 'Перемешано' : 'Запущено'}: ${chosen?.title ?? ''}`);
+        }
       } catch (err) {
         pushToast('error', errText(err));
-        return;
       }
-      window.setTimeout(() => void refreshHistory(), 700);
-      pushToast('info', `${shuffled ? 'Перемешано' : 'Плейлист запущен'}: ${first.title}`);
-      void (async () => {
-        for (const track of rest) {
-          try {
-            await api.enqueueTrack(track);
-          } catch {
-            // skip tracks SoundCloud refuses to stream
-          }
-        }
-      })();
     },
     [pushToast, refreshHistory],
   );
 
   const playAll = useCallback(
     (tracks: Track[]) => {
-      void startPlaylist(tracks, false);
+      void playContextAt(tracks, 0, { notify: true });
     },
-    [startPlaylist],
+    [playContextAt],
   );
 
   const shufflePlay = useCallback(
     (tracks: Track[]) => {
-      void startPlaylist(tracks, true);
+      const start = tracks.length > 0 ? Math.floor(Math.random() * tracks.length) : 0;
+      void playContextAt(tracks, start, { shuffled: true, notify: true });
     },
-    [startPlaylist],
+    [playContextAt],
   );
 
   const togglePause = useCallback(async () => {
@@ -1007,7 +1037,7 @@ export default function App() {
     if (view.name === 'library') {
       if (profile) void loadLibrary(profile.user_id, true);
       void refreshHistory();
-      if (discover.length === 0) void loadDiscover();
+      if (!homeData) void loadHomeData();
       return;
     }
     if (view.name === 'feed') {
@@ -1016,7 +1046,7 @@ export default function App() {
     }
     if (view.name === 'home') {
       if (homeQuery) void selectHome(homeQuery, homeLabel);
-      else void loadDiscover();
+      else void loadHomeData(true);
       return;
     }
     if (view.name === 'themes') {
@@ -1035,8 +1065,8 @@ export default function App() {
     profile,
     loadLibrary,
     refreshHistory,
-    discover.length,
-    loadDiscover,
+    homeData,
+    loadHomeData,
     homeQuery,
     homeLabel,
     selectHome,
@@ -1062,7 +1092,6 @@ export default function App() {
       : nav.view.name === 'playlist'
         ? 'library'
         : null;
-  const queueCount = queueTracks.length;
 
   // ---- track panel / comments -----------------------------------------------------------
   const openTrack = useCallback((track: Track) => {
@@ -1131,7 +1160,7 @@ export default function App() {
               discoverLoading={discoverLoading}
               activeTrackId={activeTrackId}
               playing={playing}
-              onPlay={(track) => void playTrack(track)}
+              onPlayContext={playContextAt}
               onTogglePause={() => void togglePause()}
               onEnqueue={(track) => void enqueueTrack(track)}
               onPlayNext={(track) => void playNext(track)}
@@ -1160,7 +1189,7 @@ export default function App() {
               durationMs={snapshot?.duration_ms ?? 0}
               onRefresh={() => setFeedReload((value) => value + 1)}
               onConnect={() => setProfileModalOpen(true)}
-              onPlay={(track) => void playTrack(track)}
+              onPlayContext={playContextAt}
               onTogglePause={() => void togglePause()}
               onSeek={(ms) => void seek(ms)}
               onEnqueue={(track) => void enqueueTrack(track)}
@@ -1171,8 +1200,9 @@ export default function App() {
 
           {nav.view.name === 'home' && (
             <HomeView
-              discover={discover}
-              discoverLoading={discoverLoading}
+              home={homeData}
+              homeLoading={homeDataLoading}
+              homeError={homeDataError}
               results={homeResults}
               label={homeLabel}
               loading={homeLoading}
@@ -1180,10 +1210,12 @@ export default function App() {
               activeTrackId={activeTrackId}
               playing={playing}
               onSelect={(query, label) => void selectHome(query, label)}
-              onPlay={(track) => void playTrack(track)}
+              onPlayContext={playContextAt}
               onTogglePause={() => void togglePause()}
               onEnqueue={(track) => void enqueueTrack(track)}
+              onPlayNext={(track) => void playNext(track)}
               onOpenTrack={openTrack}
+              onOpenPlaylist={(id) => navigate({ name: 'playlist', id })}
             />
           )}
 
@@ -1216,7 +1248,7 @@ export default function App() {
               positionMs={snapshot?.position_ms ?? 0}
               durationMs={snapshot?.duration_ms ?? 0}
               onQuickSearch={(tag) => void runSearch(tag)}
-              onPlay={(track) => void playTrack(track)}
+              onPlayContext={playContextAt}
               onTogglePause={() => void togglePause()}
               onSeek={(ms) => void seek(ms)}
               onEnqueue={(track) => void enqueueTrack(track)}
@@ -1236,7 +1268,7 @@ export default function App() {
               durationMs={snapshot?.duration_ms ?? 0}
               onRetry={() => setPlaylistReload((value) => value + 1)}
               onPlayAll={playAll}
-              onPlay={(track) => void playTrack(track)}
+              onPlayContext={playContextAt}
               onTogglePause={() => void togglePause()}
               onSeek={(ms) => void seek(ms)}
               onEnqueue={(track) => void enqueueTrack(track)}
@@ -1307,7 +1339,8 @@ export default function App() {
 
       <QueueDrawer
         open={queueOpen}
-        tracks={queueTracks}
+        queueLen={queueCount}
+        queueRev={queueRev}
         currentIndex={currentIndex}
         playing={playing}
         onJump={(index) => void queueJump(index)}

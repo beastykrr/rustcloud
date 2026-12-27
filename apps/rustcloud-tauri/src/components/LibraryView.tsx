@@ -1,5 +1,13 @@
 import { useMemo, useState } from 'react';
-import type { HistoryEntry, LibrarySub, PersistedProfile, Playlist, ProfileLibrary, Track } from '../types';
+import type {
+  HistoryEntry,
+  LibrarySub,
+  PersistedProfile,
+  PlayContext,
+  Playlist,
+  ProfileLibrary,
+  Track,
+} from '../types';
 import { formatCount } from '../format';
 import { Artwork } from './Artwork';
 import { CoverCard } from './CoverCard';
@@ -19,7 +27,7 @@ interface LibraryViewProps {
   discoverLoading: boolean;
   activeTrackId: number | null;
   playing: boolean;
-  onPlay: (track: Track) => void;
+  onPlayContext: PlayContext;
   onTogglePause: () => void;
   onEnqueue: (track: Track) => void;
   onPlayNext: (track: Track) => void;
@@ -66,30 +74,33 @@ function TrackGrid({
   tracks,
   activeTrackId,
   playing,
-  onPlay,
+  onPlayContext,
   onTogglePause,
   onEnqueue,
+  onPlayNext,
   onOpenTrack,
 }: {
   tracks: Track[];
   activeTrackId: number | null;
   playing: boolean;
-  onPlay: (track: Track) => void;
+  onPlayContext: PlayContext;
   onTogglePause: () => void;
   onEnqueue: (track: Track) => void;
+  onPlayNext: (track: Track) => void;
   onOpenTrack: (track: Track) => void;
 }) {
   return (
     <div className="cover-grid">
-      {tracks.map((track) => (
+      {tracks.map((track, index) => (
         <CoverCard
           key={track.id}
           track={track}
           active={activeTrackId === track.id}
           playing={playing}
-          onPlay={onPlay}
+          onPlay={() => onPlayContext(tracks, index)}
           onTogglePause={onTogglePause}
           onEnqueue={onEnqueue}
+          onPlayNext={onPlayNext}
           onOpenTrack={onOpenTrack}
         />
       ))}
@@ -149,7 +160,7 @@ export function LibraryView({
   discoverLoading,
   activeTrackId,
   playing,
-  onPlay,
+  onPlayContext,
   onTogglePause,
   onEnqueue,
   onPlayNext,
@@ -245,9 +256,10 @@ export function LibraryView({
               tracks={recent.map((entry) => entry.track)}
               activeTrackId={activeTrackId}
               playing={playing}
-              onPlay={onPlay}
+              onPlayContext={onPlayContext}
               onTogglePause={onTogglePause}
               onEnqueue={onEnqueue}
+              onPlayNext={onPlayNext}
               onOpenTrack={onOpenTrack}
             />
           ) : (
@@ -263,9 +275,10 @@ export function LibraryView({
                   tracks={discover.slice(0, 18)}
                   activeTrackId={activeTrackId}
                   playing={playing}
-                  onPlay={onPlay}
+                  onPlayContext={onPlayContext}
                   onTogglePause={onTogglePause}
                   onEnqueue={onEnqueue}
+                  onPlayNext={onPlayNext}
                   onOpenTrack={onOpenTrack}
                 />
               )}
@@ -289,9 +302,10 @@ export function LibraryView({
                   tracks={discover}
                   activeTrackId={activeTrackId}
                   playing={playing}
-                  onPlay={onPlay}
+                  onPlayContext={onPlayContext}
                   onTogglePause={onTogglePause}
                   onEnqueue={onEnqueue}
+                  onPlayNext={onPlayNext}
                   onOpenTrack={onOpenTrack}
                 />
               )}
@@ -360,9 +374,10 @@ export function LibraryView({
                     tracks={discover.slice(0, 18)}
                     activeTrackId={activeTrackId}
                     playing={playing}
-                    onPlay={onPlay}
+                    onPlayContext={onPlayContext}
                     onTogglePause={onTogglePause}
                     onEnqueue={onEnqueue}
+                    onPlayNext={onPlayNext}
                     onOpenTrack={onOpenTrack}
                   />
                 </>
@@ -373,14 +388,15 @@ export function LibraryView({
                   items={filteredLikes}
                   columns={6}
                   getKey={(track) => track.id}
-                  renderItem={(track) => (
+                  renderItem={(track, index) => (
                     <CoverCard
                       track={track}
                       active={activeTrackId === track.id}
                       playing={playing}
-                      onPlay={onPlay}
+                      onPlay={() => onPlayContext(filteredLikes, index)}
                       onTogglePause={onTogglePause}
                       onEnqueue={onEnqueue}
+                      onPlayNext={onPlayNext}
                       onOpenTrack={onOpenTrack}
                     />
                   )}
@@ -406,9 +422,10 @@ export function LibraryView({
                   tracks={discover}
                   activeTrackId={activeTrackId}
                   playing={playing}
-                  onPlay={onPlay}
+                  onPlayContext={onPlayContext}
                   onTogglePause={onTogglePause}
                   onEnqueue={onEnqueue}
+                  onPlayNext={onPlayNext}
                   onOpenTrack={onOpenTrack}
                 />
               )}
@@ -493,9 +510,10 @@ export function LibraryView({
                 tracks={discover.slice(0, 18)}
                 activeTrackId={activeTrackId}
                 playing={playing}
-                onPlay={onPlay}
+                onPlayContext={onPlayContext}
                 onTogglePause={onTogglePause}
                 onEnqueue={onEnqueue}
+                onPlayNext={onPlayNext}
                 onOpenTrack={onOpenTrack}
               />
             </>
@@ -518,9 +536,10 @@ export function LibraryView({
                   tracks={discover}
                   activeTrackId={activeTrackId}
                   playing={playing}
-                  onPlay={onPlay}
+                  onPlayContext={onPlayContext}
                   onTogglePause={onTogglePause}
                   onEnqueue={onEnqueue}
+                  onPlayNext={onPlayNext}
                   onOpenTrack={onOpenTrack}
                 />
               )}
@@ -563,7 +582,7 @@ export function LibraryView({
           entries={history}
           activeTrackId={activeTrackId}
           playing={playing}
-          onPlay={onPlay}
+          onPlayContext={onPlayContext}
           onTogglePause={onTogglePause}
           onEnqueue={onEnqueue}
           onPlayNext={onPlayNext}

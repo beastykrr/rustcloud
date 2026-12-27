@@ -3,16 +3,18 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use rc_audio::{SharedAudio, SpectrumAnalyzer};
 use rc_cache::Cache;
 use rc_core::{AppPaths, Track, TrackAccess, TrackId};
 use rc_net::SoundCloudClient;
 use rc_player::{
     Command, Player, PlayerConfig, PlayerEventOut, RepeatMode, SoundCloudStreamSource, StreamSource,
+    UnavailableSource,
 };
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
@@ -57,6 +59,36 @@ struct SpectrumState {
     buf: Vec<f32>,
 }
 
+/// Wakes the player observer early so command-driven state changes are emitted without waiting
+/// for the 250 ms tick.
+struct Wake {
+    seq: Mutex<u64>,
+    cv: Condvar,
+}
+
+impl Wake {
+    fn new() -> Self {
+        Self {
+            seq: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn notify(&self) {
+        let mut seq = self.seq.lock();
+        *seq += 1;
+        self.cv.notify_all();
+    }
+
+    fn wait(&self, timeout: Duration, seen: &mut u64) {
+        let mut seq = self.seq.lock();
+        if *seq == *seen {
+            self.cv.wait_for(&mut seq, timeout);
+        }
+        *seen = *seq;
+    }
+}
+
 struct AppState {
     client: Arc<SoundCloudClient>,
     cache: Option<Cache>,
@@ -67,6 +99,21 @@ struct AppState {
     settings: Mutex<AppStateDto>,
     color_cache: Mutex<library::ColorCache>,
     discover: Mutex<Option<Vec<Track>>>,
+    home: Mutex<Option<library::HomeDataDto>>,
+    queue_rev: AtomicU64,
+    wake: Wake,
+}
+
+impl AppState {
+    /// Monotonic revision of the queue contents (not of the playhead). The queue drawer uses it
+    /// to invalidate its paginated window when entries are added, removed or replaced.
+    fn bump_queue(&self) -> u64 {
+        self.queue_rev.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn queue_rev(&self) -> u64 {
+        self.queue_rev.load(Ordering::Relaxed)
+    }
 }
 
 #[derive(Serialize)]
@@ -75,9 +122,11 @@ struct SnapshotDto {
     duration_ms: u64,
     playing: bool,
     phase: String,
-    current: Option<usize>,
-    queue: Vec<String>,
-    queue_tracks: Vec<Track>,
+    queue_index: Option<usize>,
+    queue_len: usize,
+    queue_rev: u64,
+    current_track: Option<Track>,
+    next_track: Option<Track>,
     error: Option<String>,
     volume: f32,
     shuffle: bool,
@@ -87,6 +136,15 @@ struct SnapshotDto {
     device: Option<String>,
     spectrum: Vec<f32>,
     errors: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct QueuePageDto {
+    offset: usize,
+    limit: usize,
+    total: usize,
+    current_index: Option<usize>,
+    items: Vec<Track>,
 }
 
 fn themes_dir_for(paths: &AppPaths) -> PathBuf {
@@ -175,23 +233,62 @@ fn make_source(state: &AppState, track: &Track) -> Result<Arc<dyn StreamSource>,
     Ok(Arc::new(source) as Arc<dyn StreamSource>)
 }
 
+/// Like [`make_source`], but unplayable tracks become placeholder sources so queue indices stay
+/// aligned with the UI list and the coordinator can auto-skip with a toast and a fuse.
+fn make_queue_source(state: &AppState, track: &Track) -> Arc<dyn StreamSource> {
+    if !track.streamable {
+        return Arc::new(UnavailableSource::new(
+            track.title.clone(),
+            "not streamable",
+            track.duration_ms,
+        )) as Arc<dyn StreamSource>;
+    }
+    match track.access {
+        TrackAccess::Unavailable => Arc::new(UnavailableSource::new(
+            track.title.clone(),
+            "unavailable",
+            track.duration_ms,
+        )) as Arc<dyn StreamSource>,
+        TrackAccess::DrmProtected => Arc::new(UnavailableSource::new(
+            track.title.clone(),
+            "drm-protected",
+            track.duration_ms,
+        )) as Arc<dyn StreamSource>,
+        TrackAccess::Full | TrackAccess::PreviewOnly => Arc::new(SoundCloudStreamSource::new(
+            track,
+            state.client.clone(),
+            state.cache.clone(),
+        )) as Arc<dyn StreamSource>,
+    }
+}
+
 /// Read the current player state without draining player events — the observer thread owns
 /// `try_recv` so `record_started` runs exactly once per transition.
 fn snapshot_inner(state: &AppState) -> SnapshotDto {
     let handle = state.player.lock().handle().clone();
     let snap = handle.snapshot();
     let spectrum = capture_spectrum(&handle.audio(), &state.spectrum);
-    let queue_tracks = state.queue_tracks.lock().clone();
+    let queue_rev = state.queue_rev();
+    let (current_track, next_track) = {
+        let queue = state.queue_tracks.lock();
+        (
+            snap.current.and_then(|i| queue.get(i)).cloned(),
+            snap.next.and_then(|i| queue.get(i)).cloned(),
+        )
+    };
 
     SnapshotDto {
         position_ms: snap.position_ms,
         duration_ms: snap.duration_ms,
         playing: snap.playing,
         phase: snap.phase.to_string(),
-        current: snap.current,
-        queue: snap.queue,
-        queue_tracks,
+        queue_index: snap.current,
+        queue_len: snap.queue_len,
+        queue_rev,
+        current_track,
+        next_track,
         error: snap.error.clone(),
+
         volume: snap.volume,
         shuffle: snap.shuffle,
         repeat: snap.repeat.as_str().to_string(),
@@ -215,9 +312,11 @@ struct PlayerStateDto {
     duration_ms: u64,
     playing: bool,
     phase: String,
-    current: Option<usize>,
-    queue: Vec<String>,
-    queue_tracks: Vec<Track>,
+    queue_index: Option<usize>,
+    queue_len: usize,
+    queue_rev: u64,
+    current_track: Option<Track>,
+    next_track: Option<Track>,
     error: Option<String>,
     volume: f32,
     shuffle: bool,
@@ -229,15 +328,23 @@ struct PlayerStateDto {
     errors: Vec<String>,
 }
 
-fn player_state_from(snap: rc_player::PlayerSnapshot, queue_tracks: Vec<Track>, errors: Vec<String>) -> PlayerStateDto {
+fn player_state_from(
+    snap: rc_player::PlayerSnapshot,
+    queue_rev: u64,
+    current_track: Option<Track>,
+    next_track: Option<Track>,
+    errors: Vec<String>,
+) -> PlayerStateDto {
     PlayerStateDto {
         position_ms: snap.position_ms,
         duration_ms: snap.duration_ms,
         playing: snap.playing,
         phase: snap.phase.to_string(),
-        current: snap.current,
-        queue: snap.queue,
-        queue_tracks,
+        queue_index: snap.current,
+        queue_len: snap.queue_len,
+        queue_rev,
+        current_track,
+        next_track,
         error: snap.error,
         volume: snap.volume,
         shuffle: snap.shuffle,
@@ -254,9 +361,11 @@ fn same_playback_state(a: &PlayerStateDto, b: &PlayerStateDto) -> bool {
     a.duration_ms == b.duration_ms
         && a.playing == b.playing
         && a.phase == b.phase
-        && a.current == b.current
-        && a.queue == b.queue
-        && a.queue_tracks == b.queue_tracks
+        && a.queue_index == b.queue_index
+        && a.queue_len == b.queue_len
+        && a.queue_rev == b.queue_rev
+        && a.current_track == b.current_track
+        && a.next_track == b.next_track
         && a.error == b.error
         && a.volume == b.volume
         && a.shuffle == b.shuffle
@@ -280,10 +389,12 @@ fn spawn_player_observer(app: tauri::AppHandle) {
         let mut pending_errors: Vec<String> = Vec::new();
         let mut play_target: Option<(u64, Instant)> = None;
         let mut history_sent: HashSet<u64> = HashSet::new();
+        let mut wake_seen = 0u64;
+        let mut was_visible = true;
 
         loop {
-            std::thread::sleep(OBSERVER_TICK);
             let state = app.state::<AppState>();
+            state.wake.wait(OBSERVER_TICK, &mut wake_seen);
             let handle = state.player.lock().handle().clone();
 
             let mut started = Vec::new();
@@ -299,12 +410,13 @@ fn spawn_player_observer(app: tauri::AppHandle) {
             }
 
             let snap = handle.snapshot();
-            let queue_tracks = state.queue_tracks.lock().clone();
-            let current_track_id = snap
-                .current
-                .and_then(|i| queue_tracks.get(i))
-                .map(|t| t.id.0)
-                .filter(|id| *id != 0);
+            let (current_track, next_track, current_track_id) = {
+                let queue = state.queue_tracks.lock();
+                let current = snap.current.and_then(|i| queue.get(i)).cloned();
+                let next = snap.next.and_then(|i| queue.get(i)).cloned();
+                let id = current.as_ref().map(|t| t.id.0).filter(|id| *id != 0);
+                (current, next, id)
+            };
 
             // Best-effort play-history ping once ~30 s of actual playback have elapsed.
             if let Some(tid) = current_track_id {
@@ -339,10 +451,17 @@ fn spawn_player_observer(app: tauri::AppHandle) {
                 .map(|w| w.is_visible().unwrap_or(true))
                 .unwrap_or(true);
             if !visible {
+                was_visible = false;
                 continue;
             }
+            if !was_visible {
+                was_visible = true;
+                // Force a full state emit as soon as the window is shown again.
+                last_sent = None;
+            }
 
-            let dto = player_state_from(snap, queue_tracks, Vec::new());
+            let queue_rev = state.queue_rev();
+            let dto = player_state_from(snap, queue_rev, current_track, next_track, Vec::new());
             let structural = match &last_sent {
                 None => true,
                 Some(prev) => !same_playback_state(prev, &dto),
@@ -363,13 +482,49 @@ fn spawn_player_observer(app: tauri::AppHandle) {
     });
 }
 
+/// Put WebView2 into its low-memory target level while hidden in the tray (and back to normal on
+/// show). Safe no-op on older WebView2 runtimes and on non-Windows targets.
+#[cfg(target_os = "windows")]
+fn set_webview_hidden(window: &tauri::WebviewWindow, hidden: bool) {
+    let _ = window.with_webview(move |webview| {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        use windows_core::Interface;
+        let controller = webview.controller();
+        unsafe {
+            let _ = controller.SetIsVisible(!hidden);
+            if let Ok(core) = controller.CoreWebView2() {
+                if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                    let level = if hidden {
+                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                    } else {
+                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                    };
+                    let _ = core19.SetMemoryUsageTargetLevel(level);
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_webview_hidden(_window: &tauri::WebviewWindow, _hidden: bool) {}
+
 fn toggle_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         if window.is_visible().unwrap_or(false) {
+            let _ = app.emit("window-visibility", false);
+            set_webview_hidden(&window, true);
             let _ = window.hide();
+            app.state::<AppState>().wake.notify();
         } else {
             let _ = window.show();
+            set_webview_hidden(&window, false);
             let _ = window.set_focus();
+            let _ = app.emit("window-visibility", true);
+            app.state::<AppState>().wake.notify();
         }
     }
 }
@@ -447,6 +602,35 @@ fn play_track(state: State<'_, AppState>, track: Track) -> Result<(), String> {
         let player = state.player.lock();
         player.handle().enqueue_and_play(source);
     }
+    state.bump_queue();
+    state.wake.notify();
+    Ok(())
+}
+
+#[tauri::command]
+fn play_context(
+    state: State<'_, AppState>,
+    tracks: Vec<Track>,
+    start_index: usize,
+) -> Result<(), String> {
+    if tracks.is_empty() {
+        return Err("Список треков пуст".into());
+    }
+    if start_index >= tracks.len() {
+        return Err("Индекс трека вне очереди".into());
+    }
+    let sources: Vec<Arc<dyn StreamSource>> = tracks
+        .iter()
+        .map(|track| make_queue_source(&state, track))
+        .collect();
+    *state.queue_tracks.lock() = tracks;
+    state
+        .player
+        .lock()
+        .handle()
+        .play_context(sources, start_index);
+    state.bump_queue();
+    state.wake.notify();
     Ok(())
 }
 
@@ -458,6 +642,8 @@ fn enqueue_track(state: State<'_, AppState>, track: Track) -> Result<(), String>
         let player = state.player.lock();
         player.handle().enqueue(source);
     }
+    state.bump_queue();
+    state.wake.notify();
     Ok(())
 }
 
@@ -474,30 +660,37 @@ fn play_next(state: State<'_, AppState>, track: Track) -> Result<(), String> {
     let mut queue = state.queue_tracks.lock();
     let at = at.min(queue.len());
     queue.insert(at, track);
+    drop(queue);
+    state.bump_queue();
+    state.wake.notify();
     Ok(())
 }
 
 #[tauri::command]
 fn player_toggle_pause(state: State<'_, AppState>) -> Result<(), String> {
     state.player.lock().handle().toggle_pause();
+    state.wake.notify();
     Ok(())
 }
 
 #[tauri::command]
 fn player_next(state: State<'_, AppState>) -> Result<(), String> {
     state.player.lock().handle().next();
+    state.wake.notify();
     Ok(())
 }
 
 #[tauri::command]
 fn player_prev(state: State<'_, AppState>) -> Result<(), String> {
     state.player.lock().handle().previous();
+    state.wake.notify();
     Ok(())
 }
 
 #[tauri::command]
 fn player_seek(state: State<'_, AppState>, ms: u64) -> Result<(), String> {
     state.player.lock().handle().seek_ms(ms);
+    state.wake.notify();
     Ok(())
 }
 
@@ -506,12 +699,14 @@ fn player_set_volume(state: State<'_, AppState>, v: f32) -> Result<(), String> {
     let clamped = v.clamp(0.0, 2.0);
     state.player.lock().handle().set_volume(clamped);
     state.settings.lock().volume = clamped;
+    state.wake.notify();
     Ok(())
 }
 
 #[tauri::command]
 fn player_set_shuffle(state: State<'_, AppState>, on: bool) -> Result<(), String> {
     state.player.lock().handle().set_shuffle(on);
+    state.wake.notify();
     Ok(())
 }
 
@@ -523,6 +718,7 @@ fn player_set_repeat(state: State<'_, AppState>, mode: String) -> Result<(), Str
         _ => RepeatMode::Off,
     };
     state.player.lock().handle().set_repeat(parsed);
+    state.wake.notify();
     Ok(())
 }
 
@@ -536,6 +732,9 @@ fn queue_remove(state: State<'_, AppState>, index: usize) -> Result<(), String> 
     if index < queue.len() {
         queue.remove(index);
     }
+    drop(queue);
+    state.bump_queue();
+    state.wake.notify();
     Ok(())
 }
 
@@ -546,6 +745,7 @@ fn queue_jump(state: State<'_, AppState>, index: usize) -> Result<(), String> {
         return Err("Элемент очереди не найден".into());
     }
     state.player.lock().handle().play_index(index);
+    state.wake.notify();
     Ok(())
 }
 
@@ -556,7 +756,31 @@ fn queue_clear(state: State<'_, AppState>) -> Result<(), String> {
         player.handle().send(Command::ClearQueue);
     }
     state.queue_tracks.lock().clear();
+    state.bump_queue();
+    state.wake.notify();
     Ok(())
+}
+
+#[tauri::command]
+fn get_queue(
+    state: State<'_, AppState>,
+    offset: usize,
+    limit: usize,
+) -> Result<QueuePageDto, String> {
+    let current_index = state.player.lock().handle().snapshot().current;
+    let queue = state.queue_tracks.lock();
+    let total = queue.len();
+    let limit = limit.clamp(1, 200);
+    let offset = offset.min(total);
+    let end = (offset + limit).min(total);
+    let items = queue[offset..end].to_vec();
+    Ok(QueuePageDto {
+        offset,
+        limit,
+        total,
+        current_index,
+        items,
+    })
 }
 
 #[tauri::command]
@@ -811,6 +1035,9 @@ fn main() {
         settings: Mutex::new(settings),
         color_cache: Mutex::new(library::ColorCache::default()),
         discover: Mutex::new(None),
+        home: Mutex::new(None),
+        queue_rev: AtomicU64::new(0),
+        wake: Wake::new(),
     };
 
     tauri::Builder::default()
@@ -825,15 +1052,22 @@ fn main() {
                 let state = window.state::<AppState>();
                 if state.settings.lock().minimize_to_tray {
                     api.prevent_close();
+                    let _ = window.app_handle().emit("window-visibility", false);
+                    if let Some(main) = window.app_handle().get_webview_window("main") {
+                        set_webview_hidden(&main, true);
+                    }
                     let _ = window.hide();
+                    state.wake.notify();
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
             search_tracks,
             play_track,
+            play_context,
             enqueue_track,
             play_next,
+            get_queue,
             player_toggle_pause,
             player_next,
             player_prev,
@@ -873,6 +1107,7 @@ fn main() {
             library::set_minimize_to_tray,
             library::open_soundcloud_url,
             library::open_sc_settings,
+            library::get_home_data,
             library::get_discover_tracks,
             library::extract_artwork_color,
             load_app_state,

@@ -4,7 +4,7 @@
 use rc_core::{Comment, CommentsPage, Playlist, PlaylistId, Track, TrackAccess, TrackId, UserId};
 use rc_net::{NetError, SoundCloudClient};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tauri::State;
 
@@ -39,6 +39,15 @@ pub struct ProfileLibraryDto {
     /// True when the payload was served from the 30-minute disk cache.
     #[serde(default)]
     pub from_cache: bool,
+}
+
+/// SoundCloud-like Home payload: trending stream, recommendations and curated mixes/playlists.
+#[derive(Clone, Debug, Serialize)]
+pub struct HomeDataDto {
+    pub trending: Vec<Track>,
+    pub recommendations: Vec<Track>,
+    pub mixes: Vec<Playlist>,
+    pub playlists: Vec<Playlist>,
 }
 
 /// FIFO-capped artwork colour cache (at most [`COLOR_CACHE_MAX`] entries).
@@ -665,6 +674,121 @@ pub async fn get_discover_tracks(state: State<'_, AppState>) -> Result<Vec<Track
     tracks.truncate(DISCOVER_LIMIT);
     *state.discover.lock() = Some(tracks.clone());
     Ok(tracks)
+}
+
+/// Load the Home feeds once per session: chart/stream, recommendations from genre searches and
+/// SoundCloud search results for mixes/playlists. Cached in `AppState::home`.
+#[tauri::command]
+pub async fn get_home_data(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<HomeDataDto, String> {
+    if !force.unwrap_or(false) {
+        if let Some(cached) = state.home.lock().clone() {
+            if !cached.trending.is_empty() || !cached.recommendations.is_empty() || !cached.mixes.is_empty() {
+                return Ok(cached);
+            }
+        }
+    }
+    let client = state.client.clone();
+    let data = tauri::async_runtime::spawn_blocking(move || {
+        let mut trending: Vec<Track> = Vec::new();
+        let mut recommendations: Vec<Track> = Vec::new();
+        let mut mixes: Vec<Playlist> = Vec::new();
+        let mut playlists: Vec<Playlist> = Vec::new();
+        let mut seen_trending: HashSet<u64> = HashSet::new();
+        let mut seen_tracks: HashSet<u64> = HashSet::new();
+        let mut seen_playlists: HashSet<u64> = HashSet::new();
+
+        if let Ok(chart) = client.chart_trending(48) {
+            for track in chart {
+                if track.id.0 != 0
+                    && track.access != TrackAccess::Unavailable
+                    && seen_trending.insert(track.id.0)
+                {
+                    trending.push(track);
+                }
+            }
+            trending.truncate(36);
+        }
+        for query in ["electronic", "chill", "hip-hop", "synthwave"] {
+            if recommendations.len() >= 36 {
+                break;
+            }
+            if let Ok(page) = client.search_tracks(query, 16, None) {
+                for track in page.items {
+                    if track.id.0 != 0
+                        && track.access != TrackAccess::Unavailable
+                        && seen_tracks.insert(track.id.0)
+                    {
+                        recommendations.push(track);
+                    }
+                }
+            }
+        }
+        recommendations.truncate(36);
+
+        let mut push_playlist = |out: &mut Vec<Playlist>, playlist: Playlist| {
+            if playlist.id.0 == 0 || !seen_playlists.insert(playlist.id.0) {
+                return;
+            }
+            out.push(playlist);
+        };
+        for query in ["mix", "chill mix", "phonk mix"] {
+            if mixes.len() >= 18 {
+                break;
+            }
+            if let Ok(page) = client.search_playlists(query, 8) {
+                for playlist in page.items {
+                    push_playlist(&mut mixes, playlist);
+                }
+            }
+        }
+        for query in ["playlist", "electronic", "lo-fi"] {
+            if playlists.len() >= 18 {
+                break;
+            }
+            if let Ok(page) = client.search_playlists(query, 8) {
+                for playlist in page.items {
+                    push_playlist(&mut playlists, playlist);
+                }
+            }
+        }
+        mixes.truncate(18);
+        playlists.truncate(18);
+
+        HomeDataDto {
+            trending,
+            recommendations,
+            mixes,
+            playlists,
+        }
+    })
+    .await
+    .map_err(|e| format!("Не удалось загрузить главную: {e}"))?;
+
+    if data.trending.is_empty()
+        && data.recommendations.is_empty()
+        && data.mixes.is_empty()
+        && data.playlists.is_empty()
+    {
+        return Err("Не удалось загрузить подборки SoundCloud".into());
+    }
+    let mut data = data;
+    for track in &mut data.trending {
+        upgrade_track(track);
+    }
+    for track in &mut data.recommendations {
+        upgrade_track(track);
+    }
+    for playlist in &mut data.mixes {
+        upgrade_playlist(playlist);
+    }
+    for playlist in &mut data.playlists {
+        upgrade_playlist(playlist);
+    }
+    *state.home.lock() = Some(data.clone());
+    Ok(data)
 }
 
 /// Download the artwork (cached per URL in memory, at most 128 entries), decode JPEG/PNG

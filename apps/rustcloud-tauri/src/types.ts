@@ -123,9 +123,11 @@ export interface Snapshot {
   duration_ms: number;
   playing: boolean;
   phase: string;
-  current: number | null;
-  queue: string[];
-  queue_tracks: Track[];
+  queue_index: number | null;
+  queue_len: number;
+  queue_rev: number;
+  current_track: Track | null;
+  next_track: Track | null;
   error: string | null;
   volume: number;
   shuffle: boolean;
@@ -145,9 +147,11 @@ export interface PlayerStatePayload {
   duration_ms: number;
   playing: boolean;
   phase: string;
-  current: number | null;
-  queue: string[];
-  queue_tracks: Track[];
+  queue_index: number | null;
+  queue_len: number;
+  queue_rev: number;
+  current_track: Track | null;
+  next_track: Track | null;
   error: string | null;
   volume: number;
   shuffle: boolean;
@@ -157,6 +161,32 @@ export interface PlayerStatePayload {
   device: string | null;
   errors?: string[];
 }
+
+/** One page of the backend playback queue (`get_queue`). */
+export interface QueuePage {
+  offset: number;
+  limit: number;
+  total: number;
+  current_index: number | null;
+  items: Track[];
+}
+
+export interface Station {
+  key: string;
+  title: string;
+  subtitle: string;
+  query: string;
+}
+
+export interface HomeData {
+  trending: Track[];
+  recommendations: Track[];
+  mixes: Playlist[];
+  playlists: Playlist[];
+}
+
+/** Play a list of tracks starting at `index` via backend `play_context`. */
+export type PlayContext = (tracks: Track[], index: number) => void;
 
 export type NavTab = 'home' | 'feed' | 'library' | 'themes';
 

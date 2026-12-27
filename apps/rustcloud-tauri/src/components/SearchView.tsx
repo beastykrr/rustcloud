@@ -1,6 +1,6 @@
 import { memo, useMemo } from 'react';
 import type { MouseEvent } from 'react';
-import type { HistoryEntry, Track } from '../types';
+import type { HistoryEntry, PlayContext, Track } from '../types';
 import { clamp, formatCount, formatDuration } from '../format';
 import { Artwork } from './Artwork';
 import { CommentIcon, MusicNoteIcon, NextIcon, PauseIcon, PlayCountIcon, PlayIcon, PlusIcon } from './Icons';
@@ -16,7 +16,7 @@ interface SearchViewProps {
   positionMs: number;
   durationMs: number;
   onQuickSearch: (tag: string) => void;
-  onPlay: (track: Track) => void;
+  onPlayContext: PlayContext;
   onTogglePause: () => void;
   onSeek: (ms: number) => void;
   onEnqueue: (track: Track) => void;
@@ -42,11 +42,14 @@ function waveHeights(id: number): number[] {
 
 export interface TrackRowProps {
   track: Track;
+  /** The full list this row belongs to and the row's index in it (for `play_context`). */
+  list: Track[];
+  index: number;
   active: boolean;
   playing: boolean;
   progress: number;
   durationMs: number;
-  onPlay: (track: Track) => void;
+  onPlayContext: PlayContext;
   onTogglePause: () => void;
   onSeek: (ms: number) => void;
   onEnqueue: (track: Track) => void;
@@ -56,11 +59,13 @@ export interface TrackRowProps {
 
 export const TrackRow = memo(function TrackRow({
   track,
+  list,
+  index,
   active,
   playing,
   progress,
   durationMs,
-  onPlay,
+  onPlayContext,
   onTogglePause,
   onSeek,
   onEnqueue,
@@ -72,12 +77,12 @@ export const TrackRow = memo(function TrackRow({
 
   const handlePlayPause = () => {
     if (active) onTogglePause();
-    else onPlay(track);
+    else onPlayContext(list, index);
   };
 
   const handleWaveClick = (event: MouseEvent<HTMLDivElement>) => {
     if (!active) {
-      onPlay(track);
+      onPlayContext(list, index);
       return;
     }
     const rect = event.currentTarget.getBoundingClientRect();
@@ -142,11 +147,25 @@ export const TrackRow = memo(function TrackRow({
         </div>
 
         <div className="track-foot">
-          <button type="button" className="mini-btn" onClick={() => onEnqueue(track)}>
+          <button
+            type="button"
+            className="mini-btn"
+            onClick={(event) => {
+              event.stopPropagation();
+              onEnqueue(track);
+            }}
+          >
             <PlusIcon size={13} />
             В очередь
           </button>
-          <button type="button" className="mini-btn" onClick={() => onPlayNext(track)}>
+          <button
+            type="button"
+            className="mini-btn"
+            onClick={(event) => {
+              event.stopPropagation();
+              onPlayNext(track);
+            }}
+          >
             <NextIcon size={12} />
             Играть следующим
           </button>
@@ -155,7 +174,10 @@ export const TrackRow = memo(function TrackRow({
               type="button"
               className="mini-btn"
               title="Трек и комментарии"
-              onClick={() => onOpenTrack(track)}
+              onClick={(event) => {
+                event.stopPropagation();
+                onOpenTrack(track);
+              }}
             >
               <CommentIcon size={12} />
               {track.comment_count != null && track.comment_count > 0
@@ -173,14 +195,14 @@ export const TrackRow = memo(function TrackRow({
   );
 });
 
-function RecentCard({ entry, onPlay }: { entry: HistoryEntry; onPlay: (track: Track) => void }) {
+function RecentCard({ entry, onPlay }: { entry: HistoryEntry; onPlay: () => void }) {
   const { track } = entry;
   return (
     <button
       type="button"
       className="recent-card"
       title={`Слушать: ${track.artist} — ${track.title}`}
-      onClick={() => onPlay(track)}
+      onClick={onPlay}
     >
       <Artwork url={track.artwork_url} className="recent-art" iconSize={18} />
       <div className="recent-text">
@@ -202,7 +224,7 @@ export function SearchView({
   positionMs,
   durationMs,
   onQuickSearch,
-  onPlay,
+  onPlayContext,
   onTogglePause,
   onSeek,
   onEnqueue,
@@ -211,6 +233,7 @@ export function SearchView({
 }: SearchViewProps) {
   const showStart = !searchedQuery && !searching && results.length === 0;
   const recent = history.slice(0, 6);
+  const historyTracks = history.map((entry) => entry.track);
 
   if (showStart) {
     return (
@@ -238,8 +261,12 @@ export function SearchView({
             </div>
           ) : (
             <div className="recent-grid">
-              {recent.map((entry) => (
-                <RecentCard key={`${entry.track.id}-${entry.played_at_unix}`} entry={entry} onPlay={onPlay} />
+              {recent.map((entry, index) => (
+                <RecentCard
+                  key={`${entry.track.id}-${entry.played_at_unix}`}
+                  entry={entry}
+                  onPlay={() => onPlayContext(historyTracks, index)}
+                />
               ))}
             </div>
           )}
@@ -288,17 +315,19 @@ export function SearchView({
 
       {results.length > 0 && (
         <div className="track-list">
-          {results.map((track) => {
+          {results.map((track, index) => {
             const active = activeTrackId === track.id;
             return (
               <TrackRow
                 key={track.id}
                 track={track}
+                list={results}
+                index={index}
                 active={active}
                 playing={playing}
                 progress={active ? progress : 0}
                 durationMs={active ? activeDuration || track.duration_ms : track.duration_ms}
-                onPlay={onPlay}
+                onPlayContext={onPlayContext}
                 onTogglePause={onTogglePause}
                 onSeek={onSeek}
                 onEnqueue={onEnqueue}

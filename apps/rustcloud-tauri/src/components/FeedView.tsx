@@ -1,4 +1,4 @@
-import type { Track } from '../types';
+import type { PlayContext, Track } from '../types';
 import { clamp } from '../format';
 import { TrackRow } from './SearchView';
 import { RefreshIcon, UserIcon } from './Icons';
@@ -14,7 +14,7 @@ interface FeedViewProps {
   durationMs: number;
   onRefresh: () => void;
   onConnect: () => void;
-  onPlay: (track: Track) => void;
+  onPlayContext: PlayContext;
   onTogglePause: () => void;
   onSeek: (ms: number) => void;
   onEnqueue: (track: Track) => void;
@@ -33,7 +33,7 @@ export function FeedView({
   durationMs,
   onRefresh,
   onConnect,
-  onPlay,
+  onPlayContext,
   onTogglePause,
   onSeek,
   onEnqueue,
@@ -102,17 +102,19 @@ export function FeedView({
 
       {tracks.length > 0 && (
         <div className="track-list">
-          {tracks.map((track) => {
+          {tracks.map((track, index) => {
             const active = activeTrackId === track.id;
             return (
               <TrackRow
                 key={track.id}
                 track={track}
+                list={tracks}
+                index={index}
                 active={active}
                 playing={playing}
                 progress={active ? progress : 0}
                 durationMs={active && activeDuration > 0 ? activeDuration : track.duration_ms}
-                onPlay={onPlay}
+                onPlayContext={onPlayContext}
                 onTogglePause={onTogglePause}
                 onSeek={onSeek}
                 onEnqueue={onEnqueue}
