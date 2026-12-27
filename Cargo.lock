@@ -4623,6 +4623,7 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "url",
 ]
 
 [[package]]
@@ -5513,6 +5514,7 @@ dependencies = [
  "gtk",
  "heck",
  "http",
+ "image",
  "jni 0.21.1",
  "libc",
  "log",

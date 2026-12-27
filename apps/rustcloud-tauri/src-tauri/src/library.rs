@@ -1,21 +1,26 @@
-//! Tauri commands for the public SoundCloud profile library, playlist pages,
-//! discover feed and artwork colour extraction.
+//! Tauri commands for the SoundCloud profile library, playlist pages, comments,
+//! waveforms, OAuth account handling, discover feed and artwork colour extraction.
 
-use rc_core::{Playlist, PlaylistId, Track, TrackAccess, UserId};
+use rc_core::{Comment, CommentsPage, Playlist, PlaylistId, Track, TrackAccess, TrackId, UserId};
 use rc_net::{NetError, SoundCloudClient};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tauri::State;
 
-use crate::state::{save_settings, ProfileRef};
+use crate::state::{sanitize_oauth_token, save_settings, ProfileRef};
 use crate::{color, AppState};
 
-const LIKES_LIMIT: usize = 48;
-const PLAYLISTS_LIMIT: usize = 24;
 const FOLLOWINGS_LIMIT: usize = 24;
 const DISCOVER_LIMIT: usize = 48;
+/// Disk cache TTL for the profile library, playlists and feed data.
+pub const LIBRARY_TTL_SECS: u64 = 30 * 60;
+/// Upper bound of the in-memory artwork colour cache.
+pub const COLOR_CACHE_MAX: usize = 128;
+/// Number of bars returned by the waveform command.
+pub const WAVEFORM_BARS: usize = rc_net::WAVEFORM_BARS;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProfileDto {
     pub id: u64,
     pub username: String,
@@ -24,19 +29,67 @@ pub struct ProfileDto {
     pub track_count: Option<u64>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProfileLibraryDto {
     pub likes: Vec<Track>,
     pub playlists: Vec<Playlist>,
     pub followings: Vec<ProfileDto>,
+    #[serde(default)]
     pub errors: Vec<String>,
+    /// True when the payload was served from the 30-minute disk cache.
+    #[serde(default)]
+    pub from_cache: bool,
+}
+
+/// FIFO-capped artwork colour cache (at most [`COLOR_CACHE_MAX`] entries).
+#[derive(Default)]
+pub struct ColorCache {
+    map: HashMap<String, [u8; 3]>,
+    order: VecDeque<String>,
+}
+
+impl ColorCache {
+    pub fn get(&self, key: &str) -> Option<[u8; 3]> {
+        self.map.get(key).copied()
+    }
+
+    pub fn insert(&mut self, key: String, rgb: [u8; 3]) {
+        if let Some(slot) = self.map.get_mut(&key) {
+            *slot = rgb;
+            return;
+        }
+        while self.map.len() >= COLOR_CACHE_MAX {
+            let Some(oldest) = self.order.pop_front() else { break };
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, rgb);
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AccountStatusDto {
+    pub connected: bool,
+    pub username: Option<String>,
+    pub user_id: Option<u64>,
+    pub avatar_url: Option<String>,
+    pub minimize_to_tray: bool,
 }
 
 fn net_error(context: &str, err: NetError) -> String {
     match err {
         NetError::NotFound => format!("{context}: профиль или трек не найден в SoundCloud"),
         NetError::RateLimited => format!("{context}: SoundCloud временно ограничил запросы, попробуйте позже"),
-        NetError::Auth => format!("{context}: SoundCloud отклонил ключ доступа, попробуйте ещё раз"),
+        NetError::Auth => format!("{context}: требуется OAuth-токен SoundCloud"),
+        NetError::TokenRejected => {
+            format!("{context}: SoundCloud отклонил OAuth-токен — проверьте, что значение cookie oauth_token скопировано целиком")
+        }
+        NetError::Api(message) => format!("{context}: SoundCloud отклонил запрос ({message})"),
         NetError::Network(message) => format!("{context}: сетевая ошибка ({message})"),
         NetError::Parse(message) => format!("{context}: не удалось разобрать ответ SoundCloud ({message})"),
         other => format!("{context}: {other}"),
@@ -74,6 +127,190 @@ fn allowed_artwork_url(url: &str) -> bool {
         && (lower.contains(".sndcdn.com/") || lower.contains("soundcloud.com/"))
 }
 
+fn allowed_waveform_url(url: &str) -> bool {
+    parse_http_url(url).is_some()
+}
+
+fn parse_http_url(url: &str) -> Option<url::Url> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return None;
+    }
+    if parsed.host_str().is_none() || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    Some(parsed)
+}
+
+/// Strict whitelist for the external browser opener: only `https://soundcloud.com/...`.
+pub fn validate_soundcloud_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Недопустимая ссылка SoundCloud".into());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| "Недопустимая ссылка SoundCloud".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("Разрешены только ссылки https://soundcloud.com".into());
+    }
+    if parsed.host_str() != Some("soundcloud.com") || parsed.port().is_some() {
+        return Err("Разрешены только ссылки https://soundcloud.com".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Недопустимая ссылка SoundCloud".into());
+    }
+    if !parsed.path().starts_with('/') {
+        return Err("Недопустимая ссылка SoundCloud".into());
+    }
+    Ok(parsed.to_string())
+}
+
+pub fn open_external(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn()
+            .map_err(|e| format!("Не удалось открыть ссылку в браузере: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("Не удалось открыть ссылку в браузере: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("Не удалось открыть ссылку в браузере: {e}"))?;
+    }
+    Ok(())
+}
+
+fn library_cache_key(user_id: u64) -> String {
+    format!("library:{user_id}")
+}
+
+fn playlist_cache_key(playlist_id: u64) -> String {
+    format!("playlist:{playlist_id}")
+}
+
+fn load_library_cache(state: &AppState, user_id: u64) -> Option<ProfileLibraryDto> {
+    let cache = state.cache.as_ref()?;
+    let mut dto: ProfileLibraryDto = cache
+        .kv_get_json(&library_cache_key(user_id), LIBRARY_TTL_SECS)
+        .ok()??;
+    dto.from_cache = true;
+    dto.errors.clear();
+    Some(dto)
+}
+
+fn store_library_cache(state: &AppState, user_id: u64, dto: &ProfileLibraryDto) {
+    let Some(cache) = state.cache.as_ref() else { return };
+    if !dto.errors.is_empty() {
+        return;
+    }
+    let mut payload = dto.clone();
+    payload.from_cache = false;
+    let _ = cache.kv_put_json(&library_cache_key(user_id), &payload);
+}
+
+fn fetch_profile_library(client: &SoundCloudClient, user_id: u64) -> Result<ProfileLibraryDto, String> {
+    let uid = UserId(user_id);
+    let mut errors: Vec<String> = Vec::new();
+
+    let mut likes = match client.all_track_likes(uid) {
+        Ok(items) => items,
+        Err(err) => {
+            errors.push(net_error("Не удалось загрузить Likes", err));
+            Vec::new()
+        }
+    };
+    for track in &mut likes {
+        upgrade_track(track);
+    }
+
+    let mut own = match client.all_playlists_without_albums(uid) {
+        Ok(items) => items,
+        Err(err) => {
+            errors.push(net_error("Не удалось загрузить мои плейлисты", err));
+            Vec::new()
+        }
+    };
+    if client.has_token() {
+        match client.all_my_playlists() {
+            Ok(mut private) => own.append(&mut private),
+            Err(err) => errors.push(net_error("Не удалось загрузить приватные плейлисты", err)),
+        }
+    }
+    let liked = match client.all_liked_playlists(uid) {
+        Ok(items) => items,
+        Err(err) => {
+            errors.push(net_error("Не удалось загрузить лайкнутые плейлисты", err));
+            Vec::new()
+        }
+    };
+    let albums = match client.all_album_playlists(uid) {
+        Ok(items) => items,
+        Err(err) => {
+            errors.push(net_error("Не удалось загрузить альбомы", err));
+            Vec::new()
+        }
+    };
+    let mut playlists = rc_net::merge_library_playlists(own, liked, albums);
+    for playlist in &mut playlists {
+        upgrade_playlist(playlist);
+    }
+
+    let followings = match client.user_followings(uid, FOLLOWINGS_LIMIT as u32) {
+        Ok(page) => page
+            .items
+            .into_iter()
+            .filter(|u| u.id.0 != 0)
+            .take(FOLLOWINGS_LIMIT)
+            .map(profile_dto)
+            .collect(),
+        Err(err) => {
+            errors.push(net_error("Не удалось загрузить Following", err));
+            Vec::new()
+        }
+    };
+
+    if likes.is_empty() && playlists.is_empty() && followings.is_empty() && !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    Ok(ProfileLibraryDto {
+        likes,
+        playlists,
+        followings,
+        errors,
+        from_cache: false,
+    })
+}
+
+async fn profile_library_inner(
+    state: State<'_, AppState>,
+    user_id: u64,
+    force: bool,
+) -> Result<ProfileLibraryDto, String> {
+    if user_id == 0 {
+        return Err("Некорректный идентификатор профиля".into());
+    }
+    if !force {
+        if let Some(cached) = load_library_cache(&state, user_id) {
+            return Ok(cached);
+        }
+    }
+    let client: Arc<SoundCloudClient> = state.client.clone();
+    let dto = tauri::async_runtime::spawn_blocking(move || fetch_profile_library(&client, user_id))
+        .await
+        .map_err(|e| format!("Не удалось загрузить библиотеку профиля: {e}"))??;
+    store_library_cache(&state, user_id, &dto);
+    Ok(dto)
+}
+
 /// Resolve a SoundCloud nickname or profile URL, remember it in settings and return profile info.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn connect_profile(
@@ -108,74 +345,26 @@ pub async fn connect_profile(
     Ok(dto)
 }
 
-/// Public profile library: up to 48 likes, 24 playlists and 24 followed artists.
+/// Public profile library: full paginated likes, merged playlists and followed artists.
+/// Served from the 30-minute disk cache when fresh.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_profile_library(
     state: State<'_, AppState>,
     user_id: u64,
 ) -> Result<ProfileLibraryDto, String> {
-    if user_id == 0 {
-        return Err("Некорректный идентификатор профиля".into());
-    }
-    let client: Arc<SoundCloudClient> = state.client.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let uid = UserId(user_id);
-        let mut errors: Vec<String> = Vec::new();
-
-        let mut likes = match client.user_likes(uid, None) {
-            Ok(page) => page.items,
-            Err(err) => {
-                errors.push(net_error("Не удалось загрузить Likes", err));
-                Vec::new()
-            }
-        };
-        likes.truncate(LIKES_LIMIT);
-        for track in &mut likes {
-            upgrade_track(track);
-        }
-
-        let mut playlists = match client.user_playlists(uid, None) {
-            Ok(page) => page.items,
-            Err(err) => {
-                errors.push(net_error("Не удалось загрузить Playlists", err));
-                Vec::new()
-            }
-        };
-        playlists.retain(|p| p.id.0 != 0);
-        playlists.truncate(PLAYLISTS_LIMIT);
-        for playlist in &mut playlists {
-            upgrade_playlist(playlist);
-        }
-
-        let followings = match client.user_followings(uid, FOLLOWINGS_LIMIT as u32) {
-            Ok(page) => page
-                .items
-                .into_iter()
-                .filter(|u| u.id.0 != 0)
-                .take(FOLLOWINGS_LIMIT)
-                .map(profile_dto)
-                .collect(),
-            Err(err) => {
-                errors.push(net_error("Не удалось загрузить Following", err));
-                Vec::new()
-            }
-        };
-
-        if likes.is_empty() && playlists.is_empty() && followings.is_empty() && !errors.is_empty() {
-            return Err(errors.join("; "));
-        }
-        Ok(ProfileLibraryDto {
-            likes,
-            playlists,
-            followings,
-            errors,
-        })
-    })
-    .await
-    .map_err(|e| format!("Не удалось загрузить библиотеку профиля: {e}"))?
+    profile_library_inner(state, user_id, false).await
 }
 
-/// Full playlist with its complete track list.
+/// Same as `get_profile_library` but bypasses the disk cache and refreshes it.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn refresh_profile_library(
+    state: State<'_, AppState>,
+    user_id: u64,
+) -> Result<ProfileLibraryDto, String> {
+    profile_library_inner(state, user_id, true).await
+}
+
+/// Full playlist with stub tracks hydrated through batched `/tracks?ids=`, cached for 30 min.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_playlist_tracks(
     state: State<'_, AppState>,
@@ -184,13 +373,243 @@ pub async fn get_playlist_tracks(
     if playlist_id == 0 {
         return Err("Некорректный идентификатор плейлиста".into());
     }
+    let key = playlist_cache_key(playlist_id);
+    if let Some(cache) = state.cache.as_ref() {
+        if let Ok(Some(cached)) = cache.kv_get_json::<Playlist>(&key, LIBRARY_TTL_SECS) {
+            return Ok(cached);
+        }
+    }
     let client = state.client.clone();
-    let mut playlist = tauri::async_runtime::spawn_blocking(move || client.playlist(PlaylistId(playlist_id)))
+    let mut playlist = tauri::async_runtime::spawn_blocking(move || client.playlist_hydrated(PlaylistId(playlist_id)))
         .await
         .map_err(|e| format!("Не удалось загрузить плейлист: {e}"))?
         .map_err(|e| net_error("Не удалось загрузить плейлист", e))?;
     upgrade_playlist(&mut playlist);
+    if let Some(cache) = state.cache.as_ref() {
+        let _ = cache.kv_put_json(&key, &playlist);
+    }
     Ok(playlist)
+}
+
+/// One page (50, threaded) of track comments; pass the previous `next_href` as `cursor`.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_track_comments(
+    state: State<'_, AppState>,
+    track_id: u64,
+    cursor: Option<String>,
+) -> Result<CommentsPage, String> {
+    if track_id == 0 {
+        return Err("Некорректный идентификатор трека".into());
+    }
+    let client = state.client.clone();
+    tauri::async_runtime::spawn_blocking(move || client.track_comments(TrackId(track_id), cursor.as_deref()))
+        .await
+        .map_err(|e| format!("Не удалось загрузить комментарии: {e}"))?
+        .map_err(|e| net_error("Не удалось загрузить комментарии", e))
+}
+
+/// Post a timestamped comment as the authenticated (OAuth) user.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn post_track_comment(
+    state: State<'_, AppState>,
+    track_id: u64,
+    body: String,
+    timestamp_ms: u64,
+) -> Result<Comment, String> {
+    if track_id == 0 {
+        return Err("Некорректный идентификатор трека".into());
+    }
+    if body.trim().is_empty() {
+        return Err("Комментарий не может быть пустым".into());
+    }
+    let client = state.client.clone();
+    tauri::async_runtime::spawn_blocking(move || client.post_track_comment(TrackId(track_id), &body, timestamp_ms))
+        .await
+        .map_err(|e| format!("Не удалось отправить комментарий: {e}"))?
+        .map_err(|e| net_error("Не удалось отправить комментарий", e))
+}
+
+/// Download the waveform JSON and return 120 bars in `0..=100`, cached on disk.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_track_waveform(
+    state: State<'_, AppState>,
+    waveform_url: String,
+) -> Result<Vec<u8>, String> {
+    let trimmed = waveform_url.trim().to_string();
+    if !allowed_waveform_url(&trimmed) {
+        return Err("Недопустимая ссылка на waveform".into());
+    }
+    if let Some(cache) = state.cache.as_ref() {
+        if let Some(bytes) = cache.get_blob("waveform", &trimmed) {
+            if bytes.len() == WAVEFORM_BARS {
+                return Ok(bytes);
+            }
+        }
+    }
+    let client = state.client.clone();
+    let url = trimmed.clone();
+    let bars = tauri::async_runtime::spawn_blocking(move || client.track_waveform(&url, WAVEFORM_BARS))
+        .await
+        .map_err(|e| format!("Не удалось загрузить waveform: {e}"))?
+        .map_err(|e| net_error("Не удалось загрузить waveform", e))?;
+    if bars.len() != WAVEFORM_BARS {
+        return Err("SoundCloud вернул waveform неожиданной длины".into());
+    }
+    if let Some(cache) = state.cache.as_ref() {
+        let _ = cache.put_blob("waveform", &trimmed, &bars);
+    }
+    Ok(bars)
+}
+
+/// First page of the authenticated user's `/stream` feed.
+#[tauri::command]
+pub async fn get_feed(state: State<'_, AppState>) -> Result<Vec<Track>, String> {
+    let client = state.client.clone();
+    let mut tracks = tauri::async_runtime::spawn_blocking(move || client.get_feed())
+        .await
+        .map_err(|e| format!("Не удалось загрузить ленту: {e}"))?
+        .map_err(|e| net_error("Не удалось загрузить ленту", e))?;
+    tracks.retain(|t| t.id.0 != 0);
+    for track in &mut tracks {
+        upgrade_track(track);
+    }
+    Ok(tracks)
+}
+
+/// Recently played tracks from `/me/play-history/tracks` (OAuth required).
+#[tauri::command]
+pub async fn get_play_history(state: State<'_, AppState>) -> Result<Vec<Track>, String> {
+    let client = state.client.clone();
+    let mut tracks = tauri::async_runtime::spawn_blocking(move || client.get_play_history())
+        .await
+        .map_err(|e| format!("Не удалось загрузить историю прослушивания: {e}"))?
+        .map_err(|e| net_error("Не удалось загрузить историю прослушивания", e))?;
+    tracks.retain(|t| t.id.0 != 0);
+    for track in &mut tracks {
+        upgrade_track(track);
+    }
+    Ok(tracks)
+}
+
+/// Like (`liked = true`) or unlike a track as the authenticated user.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_track_like(
+    state: State<'_, AppState>,
+    user_id: u64,
+    track_id: u64,
+    liked: bool,
+) -> Result<(), String> {
+    if user_id == 0 || track_id == 0 {
+        return Err("Некорректный идентификатор профиля или трека".into());
+    }
+    let client = state.client.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        client.set_track_like(UserId(user_id), TrackId(track_id), liked)
+    })
+    .await
+    .map_err(|e| format!("Не удалось изменить лайк: {e}"))?
+    .map_err(|e| net_error("Не удалось изменить лайк", e))?;
+    if let Some(cache) = state.cache.as_ref() {
+        let _ = cache.kv_delete(&library_cache_key(user_id));
+    }
+    Ok(())
+}
+
+fn account_status(state: &AppState) -> AccountStatusDto {
+    let settings = state.settings.lock();
+    let profile = settings.profile.clone();
+    AccountStatusDto {
+        connected: state.client.has_token(),
+        username: profile.as_ref().map(|p| p.username.clone()),
+        user_id: profile.as_ref().map(|p| p.user_id),
+        avatar_url: profile.as_ref().and_then(|p| p.avatar_url.clone()),
+        minimize_to_tray: settings.minimize_to_tray,
+    }
+}
+
+/// Current OAuth connection state plus the stored profile reference.
+#[tauri::command]
+pub fn get_account_status(state: State<'_, AppState>) -> Result<AccountStatusDto, String> {
+    Ok(account_status(&state))
+}
+
+/// Validate an OAuth token against `GET /me`, persist it and the account profile.
+#[tauri::command]
+pub async fn login_oauth(
+    state: State<'_, AppState>,
+    token: String,
+) -> Result<AccountStatusDto, String> {
+    let Some(clean) = sanitize_oauth_token(Some(&token)) else {
+        return Err("Некорректный OAuth-токен: пустое значение или недопустимые символы".into());
+    };
+    let previous = state.client.oauth_token();
+    state.client.set_token(Some(clean.clone()));
+    let client = state.client.clone();
+    let user = match tauri::async_runtime::spawn_blocking(move || client.get_me()).await {
+        Ok(Ok(user)) => user,
+        Ok(Err(err)) => {
+            state.client.set_token(previous);
+            return Err(net_error("Не удалось войти по OAuth-токену", err));
+        }
+        Err(err) => {
+            state.client.set_token(previous);
+            return Err(format!("Не удалось войти по OAuth-токену: {err}"));
+        }
+    };
+    let dto = profile_dto(user);
+    if dto.id == 0 {
+        state.client.set_token(previous);
+        return Err("SoundCloud не вернул профиль для этого токена".into());
+    }
+    let snapshot = {
+        let mut settings = state.settings.lock();
+        settings.oauth_token = Some(clean);
+        settings.profile = Some(ProfileRef {
+            username: dto.username.clone(),
+            user_id: dto.id,
+            avatar_url: dto.avatar_url.clone(),
+        });
+        settings.clone()
+    };
+    save_settings(&state.paths, &snapshot)?;
+    Ok(account_status(&state))
+}
+
+/// Forget the OAuth token (public profile reference is kept).
+#[tauri::command]
+pub fn logout_oauth(state: State<'_, AppState>) -> Result<AccountStatusDto, String> {
+    state.client.set_token(None);
+    let snapshot = {
+        let mut settings = state.settings.lock();
+        settings.oauth_token = None;
+        settings.clone()
+    };
+    save_settings(&state.paths, &snapshot)?;
+    Ok(account_status(&state))
+}
+
+/// Enable/disable hiding into the system tray on window close.
+#[tauri::command]
+pub fn set_minimize_to_tray(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    let snapshot = {
+        let mut settings = state.settings.lock();
+        settings.minimize_to_tray = enabled;
+        settings.clone()
+    };
+    save_settings(&state.paths, &snapshot)
+}
+
+/// Open an `https://soundcloud.com/...` URL in the system browser.
+#[tauri::command]
+pub fn open_soundcloud_url(url: String) -> Result<(), String> {
+    let clean = validate_soundcloud_url(&url)?;
+    open_external(&clean)
+}
+
+/// Open the SoundCloud account settings page in the system browser.
+#[tauri::command]
+pub fn open_sc_settings() -> Result<(), String> {
+    open_external("https://soundcloud.com/settings")
 }
 
 /// Popular public tracks used to keep Home (and the Library cover grid) populated.
@@ -245,8 +664,8 @@ pub async fn get_discover_tracks(state: State<'_, AppState>) -> Result<Vec<Track
     Ok(tracks)
 }
 
-/// Download the artwork (cached per URL in memory), decode JPEG/PNG 24×24 and return its
-/// most expressive dominant colour.
+/// Download the artwork (cached per URL in memory, at most 128 entries), decode JPEG/PNG
+/// 24×24 and return its most expressive dominant colour.
 #[tauri::command]
 pub async fn extract_artwork_color(
     state: State<'_, AppState>,
@@ -260,7 +679,7 @@ pub async fn extract_artwork_color(
         return Err("Недопустимый адрес обложки".into());
     }
     if let Some(cached) = state.color_cache.lock().get(&trimmed) {
-        return Ok(*cached);
+        return Ok(cached);
     }
 
     let client = state.client.clone();
@@ -274,10 +693,64 @@ pub async fn extract_artwork_color(
     .await
     .map_err(|e| format!("Не удалось извлечь цвет обложки: {e}"))??;
 
-    let mut cache = state.color_cache.lock();
-    if cache.len() >= 512 {
-        cache.clear();
-    }
-    cache.insert(trimmed, rgb);
+    state.color_cache.lock().insert(trimmed, rgb);
     Ok(rgb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn color_cache_is_fifo_capped_at_128() {
+        let mut cache = ColorCache::default();
+        for i in 0..COLOR_CACHE_MAX {
+            cache.insert(format!("url-{i}"), [i as u8, 0, 0]);
+        }
+        assert_eq!(cache.len(), COLOR_CACHE_MAX);
+        assert_eq!(cache.get("url-0"), Some([0, 0, 0]));
+        cache.insert("overflow".into(), [9, 9, 9]);
+        assert_eq!(cache.len(), COLOR_CACHE_MAX);
+        assert_eq!(cache.get("url-0"), None, "oldest entry evicted");
+        assert_eq!(cache.get("url-1"), Some([1, 0, 0]));
+        assert_eq!(cache.get("overflow"), Some([9, 9, 9]));
+        // Updating an existing key does not grow the cache or evict anything.
+        cache.insert("overflow".into(), [7, 7, 7]);
+        assert_eq!(cache.len(), COLOR_CACHE_MAX);
+        assert_eq!(cache.get("overflow"), Some([7, 7, 7]));
+        assert_eq!(cache.get("url-1"), Some([1, 0, 0]));
+    }
+
+    #[test]
+    fn soundcloud_url_whitelist_is_strict() {
+        assert!(validate_soundcloud_url("https://soundcloud.com/settings").is_ok());
+        assert!(validate_soundcloud_url("https://soundcloud.com/artist/track-123?si=abc").is_ok());
+        assert!(validate_soundcloud_url("https://soundcloud.com/").is_ok());
+        assert!(validate_soundcloud_url("https://soundcloud.com").is_ok());
+
+        for bad in [
+            "",
+            "http://soundcloud.com/settings",
+            "https://soundcloud.com.evil.example/settings",
+            "https://evil.example/soundcloud.com/settings",
+            "https://soundcloud.com@evil.example/settings",
+            "https://user:pass@soundcloud.com/settings",
+            "https://soundcloud.com:8443/settings",
+            "javascript:alert(1)",
+            "file:///C:/windows/system32/calc.exe",
+            "https://soundcloud.com/settings\nhttps://evil.example",
+            "soundcloud.com/settings",
+        ] {
+            assert!(validate_soundcloud_url(bad).is_err(), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn waveform_url_accepts_only_http_and_https() {
+        assert!(allowed_waveform_url("https://wave.sndcdn.com/abc_m.json"));
+        assert!(allowed_waveform_url("http://127.0.0.1:9000/w.json"));
+        assert!(!allowed_waveform_url("file:///C:/secret.json"));
+        assert!(!allowed_waveform_url("javascript:alert(1)"));
+        assert!(!allowed_waveform_url(""));
+    }
 }

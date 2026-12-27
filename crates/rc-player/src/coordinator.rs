@@ -129,6 +129,7 @@ pub enum PlayerEventOut {
 }
 
 /// Handle held by the UI.
+#[derive(Clone)]
 pub struct PlayerHandle {
     cmd_tx: Sender<Command>,
     snapshot: Arc<Snapshot>,

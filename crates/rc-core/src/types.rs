@@ -61,6 +61,7 @@ pub struct Track {
     pub streamable: bool,
     pub access: TrackAccess,
     pub waveform_url: Option<String>,
+    pub comment_count: Option<u64>,
     pub label_name: Option<String>,
     pub explicit: bool,
 }
@@ -84,7 +85,29 @@ pub struct Playlist {
     pub duration_ms: u64,
     pub permalink_url: String,
     pub is_album: bool,
+    /// Set by the library merge: `"own"`, `"liked"` or `"album"`.
+    #[serde(default)]
+    pub source: Option<String>,
     pub tracks: Vec<Track>,
+}
+
+/// A SoundCloud track comment (threaded timestamps are milliseconds from the track start).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Comment {
+    pub id: u64,
+    pub body: String,
+    pub timestamp_ms: u64,
+    pub created_at: Option<String>,
+    pub username: String,
+    pub avatar_url: Option<String>,
+    pub parent_id: Option<u64>,
+}
+
+/// One page of track comments; `next_href` is the cursor URL for the next page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CommentsPage {
+    pub comments: Vec<Comment>,
+    pub next_href: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]

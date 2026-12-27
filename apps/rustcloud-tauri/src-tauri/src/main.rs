@@ -1,20 +1,23 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use rc_audio::{SharedAudio, SpectrumAnalyzer};
 use rc_cache::Cache;
-use rc_core::{AppPaths, Track, TrackAccess};
+use rc_core::{AppPaths, Track, TrackAccess, TrackId};
 use rc_net::SoundCloudClient;
 use rc_player::{
-    Command, Player, PlayerConfig, RepeatMode, SoundCloudStreamSource, StreamSource,
+    Command, Player, PlayerConfig, PlayerEventOut, RepeatMode, SoundCloudStreamSource, StreamSource,
 };
 use serde::Serialize;
-use tauri::State;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager, State};
 
 mod color;
 mod library;
@@ -62,7 +65,7 @@ struct AppState {
     spectrum: Mutex<SpectrumState>,
     queue_tracks: Mutex<Vec<Track>>,
     settings: Mutex<AppStateDto>,
-    color_cache: Mutex<std::collections::HashMap<String, [u8; 3]>>,
+    color_cache: Mutex<library::ColorCache>,
     discover: Mutex<Option<Vec<Track>>>,
 }
 
@@ -172,31 +175,12 @@ fn make_source(state: &AppState, track: &Track) -> Result<Arc<dyn StreamSource>,
     Ok(Arc::new(source) as Arc<dyn StreamSource>)
 }
 
+/// Read the current player state without draining player events — the observer thread owns
+/// `try_recv` so `record_started` runs exactly once per transition.
 fn snapshot_inner(state: &AppState) -> SnapshotDto {
-    let (snap, errors, started) = {
-        let player = state.player.lock();
-        let handle = player.handle();
-        let snap = handle.snapshot();
-        let mut errors = Vec::new();
-        let mut started = Vec::new();
-        while let Some(ev) = handle.try_recv() {
-            match ev {
-                rc_player::PlayerEventOut::Failed { message, .. } => errors.push(message),
-                rc_player::PlayerEventOut::TrackStarted { index } => started.push(index),
-                _ => {}
-            }
-        }
-        (snap, errors, started)
-    };
-
-    for index in started {
-        record_started(state, index);
-    }
-
-    let spectrum = {
-        let audio = { state.player.lock().audio() };
-        capture_spectrum(&audio, &state.spectrum)
-    };
+    let handle = state.player.lock().handle().clone();
+    let snap = handle.snapshot();
+    let spectrum = capture_spectrum(&handle.audio(), &state.spectrum);
     let queue_tracks = state.queue_tracks.lock().clone();
 
     SnapshotDto {
@@ -215,12 +199,220 @@ fn snapshot_inner(state: &AppState) -> SnapshotDto {
         eq_enabled: snap.eq_enabled,
         device: snap.device.clone(),
         spectrum,
-        errors,
+        errors: Vec::new(),
     }
 }
 
 fn refresh_snapshot(state: &AppState) -> Result<SnapshotDto, String> {
     Ok(snapshot_inner(state))
+}
+
+/// Payload emitted on the `player-state` event whenever playback state changes, plus one
+/// position tick per second while playing.
+#[derive(Clone, Serialize, PartialEq)]
+struct PlayerStateDto {
+    position_ms: u64,
+    duration_ms: u64,
+    playing: bool,
+    phase: String,
+    current: Option<usize>,
+    queue: Vec<String>,
+    queue_tracks: Vec<Track>,
+    error: Option<String>,
+    volume: f32,
+    shuffle: bool,
+    repeat: String,
+    eq_gains: [f32; 10],
+    eq_enabled: bool,
+    device: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    errors: Vec<String>,
+}
+
+fn player_state_from(snap: rc_player::PlayerSnapshot, queue_tracks: Vec<Track>, errors: Vec<String>) -> PlayerStateDto {
+    PlayerStateDto {
+        position_ms: snap.position_ms,
+        duration_ms: snap.duration_ms,
+        playing: snap.playing,
+        phase: snap.phase.to_string(),
+        current: snap.current,
+        queue: snap.queue,
+        queue_tracks,
+        error: snap.error,
+        volume: snap.volume,
+        shuffle: snap.shuffle,
+        repeat: snap.repeat.as_str().to_string(),
+        eq_gains: snap.eq_gains,
+        eq_enabled: snap.eq_enabled,
+        device: snap.device,
+        errors,
+    }
+}
+
+/// Compare everything except the playhead position and transient error list.
+fn same_playback_state(a: &PlayerStateDto, b: &PlayerStateDto) -> bool {
+    a.duration_ms == b.duration_ms
+        && a.playing == b.playing
+        && a.phase == b.phase
+        && a.current == b.current
+        && a.queue == b.queue
+        && a.queue_tracks == b.queue_tracks
+        && a.error == b.error
+        && a.volume == b.volume
+        && a.shuffle == b.shuffle
+        && a.repeat == b.repeat
+        && a.eq_gains == b.eq_gains
+        && a.eq_enabled == b.eq_enabled
+        && a.device == b.device
+}
+
+const OBSERVER_TICK: Duration = Duration::from_millis(250);
+const POSITION_TICK: Duration = Duration::from_secs(1);
+const PLAY_HISTORY_AFTER: Duration = Duration::from_secs(30);
+
+/// Background observer: drains player events, records started tracks, sends the best-effort
+/// 30-second play-history ping and emits `player-state` only on change (or a 1 s tick while
+/// playing). Emits nothing while the main window is hidden.
+fn spawn_player_observer(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let mut last_sent: Option<PlayerStateDto> = None;
+        let mut last_tick = Instant::now();
+        let mut pending_errors: Vec<String> = Vec::new();
+        let mut play_target: Option<(u64, Instant)> = None;
+        let mut history_sent: HashSet<u64> = HashSet::new();
+
+        loop {
+            std::thread::sleep(OBSERVER_TICK);
+            let state = app.state::<AppState>();
+            let handle = state.player.lock().handle().clone();
+
+            let mut started = Vec::new();
+            while let Some(ev) = handle.try_recv() {
+                match ev {
+                    PlayerEventOut::Failed { message, .. } => pending_errors.push(message),
+                    PlayerEventOut::TrackStarted { index } => started.push(index),
+                    _ => {}
+                }
+            }
+            for index in started {
+                record_started(&state, index);
+            }
+
+            let snap = handle.snapshot();
+            let queue_tracks = state.queue_tracks.lock().clone();
+            let current_track_id = snap
+                .current
+                .and_then(|i| queue_tracks.get(i))
+                .map(|t| t.id.0)
+                .filter(|id| *id != 0);
+
+            // Best-effort play-history ping once ~30 s of actual playback have elapsed.
+            if let Some(tid) = current_track_id {
+                if snap.playing && snap.phase == "playing" {
+                    match &mut play_target {
+                        Some((id, since)) if *id == tid => {
+                            if !history_sent.contains(&tid) && since.elapsed() >= PLAY_HISTORY_AFTER {
+                                history_sent.insert(tid);
+                                let client = state.client.clone();
+                                std::thread::spawn(move || {
+                                    if let Err(err) = client.record_play(TrackId(tid)) {
+                                        eprintln!("rustcloud: play-history ping failed: {err}");
+                                    }
+                                });
+                            }
+                        }
+                        _ => play_target = Some((tid, Instant::now())),
+                    }
+                } else {
+                    match &mut play_target {
+                        Some((id, since)) if *id == tid => *since = Instant::now(),
+                        _ => play_target = None,
+                    }
+                }
+            } else {
+                play_target = None;
+            }
+
+            // Hidden in the tray: keep draining events and history, but send no UI events.
+            let visible = app
+                .get_webview_window("main")
+                .map(|w| w.is_visible().unwrap_or(true))
+                .unwrap_or(true);
+            if !visible {
+                continue;
+            }
+
+            let dto = player_state_from(snap, queue_tracks, Vec::new());
+            let structural = match &last_sent {
+                None => true,
+                Some(prev) => !same_playback_state(prev, &dto),
+            };
+            let errors_due = !pending_errors.is_empty();
+            let now = Instant::now();
+            let tick_due = dto.playing && now.duration_since(last_tick) >= POSITION_TICK;
+            if !(structural || errors_due || tick_due) {
+                continue;
+            }
+            let mut payload = dto.clone();
+            payload.errors = std::mem::take(&mut pending_errors);
+            if app.emit("player-state", &payload).is_ok() {
+                last_sent = Some(dto);
+                last_tick = now;
+            }
+        }
+    });
+}
+
+fn toggle_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        if window.is_visible().unwrap_or(false) {
+            let _ = window.hide();
+        } else {
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }
+}
+
+fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
+    let show_hide = MenuItem::with_id(app, "show_hide", "Показать / Скрыть", true, None::<&str>)?;
+    let play_pause = MenuItem::with_id(app, "play_pause", "Play / Pause", true, None::<&str>)?;
+    let next_track = MenuItem::with_id(app, "next_track", "Следующий трек", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_hide, &play_pause, &next_track, &quit])?;
+
+    let mut builder = TrayIconBuilder::with_id("rustcloud-tray")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .tooltip("RustCloud")
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "show_hide" => toggle_main_window(app),
+            "play_pause" => {
+                let state = app.state::<AppState>();
+                state.player.lock().handle().toggle_pause();
+            }
+            "next_track" => {
+                let state = app.state::<AppState>();
+                state.player.lock().handle().next();
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                toggle_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -426,6 +618,13 @@ fn get_spectrum(state: State<'_, AppState>) -> Result<Vec<f32>, String> {
     Ok(capture_spectrum(&audio, &state.spectrum))
 }
 
+/// Light FFT bar query for the visualiser loop (called ~24 FPS while playing and visible).
+#[tauri::command]
+fn get_fft_bars(state: State<'_, AppState>) -> Result<Vec<f32>, String> {
+    let audio = { state.player.lock().audio() };
+    Ok(capture_spectrum(&audio, &state.spectrum))
+}
+
 #[tauri::command]
 fn list_themes(state: State<'_, AppState>) -> Result<Vec<String>, String> {
     let dir = themes_dir_for(&state.paths);
@@ -569,6 +768,9 @@ fn main() {
 
     let settings = load_settings(&paths);
     let client = Arc::new(SoundCloudClient::new(Some(&paths.cache_dir)));
+    if let Some(token) = settings.oauth_token.clone() {
+        client.set_token(Some(token));
+    }
     let cache = Cache::open(&paths.cache_dir, CACHE_BUDGET_BYTES).ok();
 
     let config = PlayerConfig {
@@ -607,12 +809,26 @@ fn main() {
         spectrum: Mutex::new(spectrum),
         queue_tracks: Mutex::new(Vec::new()),
         settings: Mutex::new(settings),
-        color_cache: Mutex::new(std::collections::HashMap::new()),
+        color_cache: Mutex::new(library::ColorCache::default()),
         discover: Mutex::new(None),
     };
 
     tauri::Builder::default()
         .manage(state)
+        .setup(|app| {
+            build_tray(app)?;
+            spawn_player_observer(app.handle().clone());
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<AppState>();
+                if state.settings.lock().minimize_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             search_tracks,
             play_track,
@@ -634,6 +850,7 @@ fn main() {
             eq_reset,
             get_snapshot,
             get_spectrum,
+            get_fft_bars,
             list_themes,
             read_custom_css,
             themes_folder_path,
@@ -642,7 +859,20 @@ fn main() {
             clear_history,
             library::connect_profile,
             library::get_profile_library,
+            library::refresh_profile_library,
             library::get_playlist_tracks,
+            library::get_track_comments,
+            library::post_track_comment,
+            library::get_track_waveform,
+            library::get_feed,
+            library::get_play_history,
+            library::set_track_like,
+            library::get_account_status,
+            library::login_oauth,
+            library::logout_oauth,
+            library::set_minimize_to_tray,
+            library::open_soundcloud_url,
+            library::open_sc_settings,
             library::get_discover_tracks,
             library::extract_artwork_color,
             load_app_state,

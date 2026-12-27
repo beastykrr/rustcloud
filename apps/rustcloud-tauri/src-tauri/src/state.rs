@@ -74,6 +74,10 @@ pub struct AppStateDto {
     pub theme: ThemeSettings,
     pub volume: f32,
     pub eq: EqState,
+    /// SoundCloud OAuth token used as `Authorization: OAuth <token>` on API requests.
+    pub oauth_token: Option<String>,
+    /// Hide the window into the system tray instead of exiting on close.
+    pub minimize_to_tray: bool,
 }
 
 impl Default for AppStateDto {
@@ -85,8 +89,23 @@ impl Default for AppStateDto {
             theme: ThemeSettings::default(),
             volume: 0.8,
             eq: EqState::default(),
+            oauth_token: None,
+            minimize_to_tray: true,
         }
     }
+}
+
+/// Trim an OAuth token and reject values that could not be a SoundCloud bearer token
+/// (empty, whitespace/control characters or absurdly long).
+pub fn sanitize_oauth_token(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return None;
+    }
+    if !trimmed.chars().all(|c| c.is_ascii_graphic()) {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 fn valid_hex_color(value: &str) -> Option<String> {
@@ -137,6 +156,8 @@ impl AppStateDto {
         } else {
             String::new()
         };
+
+        self.oauth_token = sanitize_oauth_token(self.oauth_token.as_deref());
 
         for gain in &mut self.eq.gains {
             if !gain.is_finite() {
@@ -225,8 +246,12 @@ mod tests {
                 enabled: true,
                 gains: [99.0; 10],
             },
+            oauth_token: Some("  bad token \n".into()),
+            minimize_to_tray: false,
         };
         state.sanitize();
+        assert_eq!(state.oauth_token, None);
+        assert!(!state.minimize_to_tray);
         assert_eq!(state.history.len(), HISTORY_MAX);
         assert_eq!(state.history[0].track.id, TrackId(1));
         assert_eq!(state.local_likes.len(), 2);
@@ -281,6 +306,8 @@ mod tests {
             enabled: true,
             gains: [1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         };
+        state.oauth_token = Some("  oauth-token_123  ".into());
+        state.minimize_to_tray = false;
         state.sanitize();
         save_settings(&paths, &state).unwrap();
         let reloaded = load_settings(&paths);
@@ -288,14 +315,38 @@ mod tests {
         assert_eq!(reloaded.theme.seed_color, "#A855F7");
         assert_eq!(reloaded.theme.base_mode, "amoled");
         assert_eq!(reloaded.profile.unwrap().username, "lo");
+        assert_eq!(reloaded.oauth_token.as_deref(), Some("oauth-token_123"));
+        assert!(!reloaded.minimize_to_tray);
 
-        // Written JSON uses the camelCase theme keys the frontend expects.
+        // Written JSON uses the snake_case keys for OAuth settings.
         let raw: serde_json::Value = serde_json::from_slice(&fs::read(settings_path(&paths)).unwrap()).unwrap();
+        assert_eq!(raw["oauth_token"], "oauth-token_123");
+        assert_eq!(raw["minimize_to_tray"], false);
         assert_eq!(raw["theme"]["baseMode"], "amoled");
         assert_eq!(raw["theme"]["seedColor"], "#A855F7");
         assert_eq!(raw["theme"]["tintStrength"], 12);
         assert_eq!(raw["theme"]["customCssName"], "");
         assert_eq!(raw["theme"]["dynamicCover"], false);
+
+        // Old settings files without the new keys load with defaults (tray collapse on).
+        let dir2 = dir.join("legacy");
+        fs::create_dir_all(&dir2).unwrap();
+        fs::write(dir2.join("settings.json"), br#"{"volume":0.5}"#).unwrap();
+        let legacy_paths = AppPaths {
+            root: dir2.clone(),
+            config_dir: dir2.join("config"),
+            data_dir: dir2.join("data"),
+            cache_dir: dir2.join("cache"),
+            themes_dir: dir2.join("themes"),
+            plugins_dir: dir2.join("plugins"),
+            lyrics_dir: dir2.join("lyrics"),
+            logs_dir: dir2.join("logs"),
+            portable: false,
+        };
+        let legacy = load_settings(&legacy_paths);
+        assert_eq!(legacy.oauth_token, None);
+        assert!(legacy.minimize_to_tray);
+        assert_eq!(legacy.volume, 0.5);
 
         let _ = fs::remove_dir_all(&dir);
     }
