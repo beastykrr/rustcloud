@@ -59,11 +59,17 @@ export const api = {
     invoke<Playlist>('get_playlist_tracks', { playlist_id: playlistId }),
   getTrackComments: (trackId: number, cursor?: string | null) =>
     invoke<CommentsPage>('get_track_comments', { track_id: trackId, cursor: cursor ?? null }),
-  postTrackComment: (trackId: number, body: string, timestampMs: number) =>
+  postTrackComment: (
+    trackId: number,
+    body: string,
+    timestampMs: number,
+    parentId?: number | null,
+  ) =>
     invoke<Comment>('post_track_comment', {
       track_id: trackId,
       body,
       timestamp_ms: Math.max(0, Math.round(timestampMs)),
+      parent_id: parentId ?? null,
     }),
   getTrackWaveform: (waveformUrl: string) =>
     invoke<number[]>('get_track_waveform', { waveform_url: waveformUrl }),

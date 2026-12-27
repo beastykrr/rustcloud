@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
+import { computeVirtualRange } from '../virtualRange';
 
 interface VirtualGridProps<T> {
   items: T[];
@@ -100,11 +101,15 @@ export function VirtualGrid<T>({
   }, [width, columns, columnGap, rowGap]);
   const rowHeight = measuredRow > 0 ? measuredRow : estimatedRow;
 
-  const totalRows = Math.ceil(items.length / columns);
-  const firstVisible = Math.max(0, Math.floor(Math.max(0, view.top) / rowHeight));
-  const lastVisible = Math.min(totalRows, Math.ceil((Math.max(0, view.top) + view.height) / rowHeight));
-  const startRow = Math.max(0, firstVisible - overscan);
-  const endRow = Math.min(totalRows, lastVisible + overscan);
+  const range = computeVirtualRange({
+    itemCount: items.length,
+    columns,
+    rowHeight,
+    viewportTop: view.top,
+    viewportHeight: view.height,
+    overscan,
+  });
+  const { totalRows, startRow, endRow } = range;
 
   // Measure the real height of a rendered row once and keep it in sync.
   useLayoutEffect(() => {

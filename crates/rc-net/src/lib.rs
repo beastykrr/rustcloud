@@ -273,7 +273,7 @@ pub fn classify_access(track: &Value) -> TrackAccess {
         }
     }
     let Some(transcodings) = track["media"]["transcodings"].as_array() else {
-        return if streamable { TrackAccess::Unavailable } else { TrackAccess::Unavailable };
+        return TrackAccess::Unavailable;
     };
     let mut usable_full = false;
     let mut usable_preview = false;
@@ -488,34 +488,118 @@ pub fn merge_playlist_tracks(
     out
 }
 
-/// Parse one SoundCloud comment object.
-pub fn parse_comment(v: &Value) -> Comment {
+/// Extract a leading `@handle` from a SoundCloud comment body (`@nick: text`, `@nick text`).
+///
+/// SoundCloud's API v2 `/comments` endpoint currently returns flat `collection` items with no
+/// `parent_id`/`replies` fields; replies are encoded as a leading `@handle` mention in `body`.
+pub fn extract_reply_handle(body: &str) -> Option<String> {
+    let rest = body.trim_start().strip_prefix('@')?;
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, ':' | ',' | ';'))
+        .unwrap_or(rest.len());
+    let handle = &rest[..end];
+    let first = handle.chars().next()?;
+    if !(first.is_alphanumeric() || first == '_') {
+        return None;
+    }
+    Some(handle.to_string())
+}
+
+/// Parse one SoundCloud comment object, marking `is_track_author` against the track owner id.
+pub fn parse_comment_for_track(v: &Value, track_author_id: Option<u64>) -> Comment {
+    let body = v["body"].as_str().unwrap_or("").to_string();
+    let reply_obj = v.get("reply_to").filter(|r| !r.is_null());
+    let reply_to_parent = reply_obj
+        .and_then(|r| r["id"].as_u64().or_else(|| r.as_u64()));
+    let reply_to_name = reply_obj.and_then(|r| {
+        r["username"]
+            .as_str()
+            .or_else(|| r.as_str().filter(|s| !s.starts_with("http")))
+            .map(str::to_string)
+    });
+    let parent_id = reply_to_parent.or_else(|| v["parent_id"].as_u64());
+    let mention = extract_reply_handle(&body);
+    let reply_to = reply_to_name.or(mention);
+    let is_reply = parent_id.is_some()
+        || reply_to.is_some()
+        || reply_obj.is_some()
+        || v["self_reply"].as_bool().unwrap_or(false);
+    let user_id = v["user"]["id"].as_u64().or_else(|| v["user_id"].as_u64());
     Comment {
         id: v["id"].as_u64().unwrap_or(0),
-        body: v["body"].as_str().unwrap_or("").to_string(),
+        body,
         timestamp_ms: v["timestamp"].as_u64().unwrap_or(0),
         created_at: v["created_at"].as_str().map(str::to_string),
         username: v["user"]["username"].as_str().unwrap_or("Unknown").to_string(),
         avatar_url: v["user"]["avatar_url"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
-        parent_id: v["reply_to"]["id"].as_u64().or_else(|| v["parent_id"].as_u64()),
+        user_id,
+        is_track_author: matches!((user_id, track_author_id), (Some(uid), Some(author)) if uid == author),
+        parent_id,
+        is_reply,
+        reply_to,
     }
 }
 
+/// Parse one SoundCloud comment object.
+pub fn parse_comment(v: &Value) -> Comment {
+    parse_comment_for_track(v, None)
+}
+
 /// Parse a `/tracks/{id}/comments` page (`threaded=1&filter_replies=0`).
-pub fn parse_comments_page(v: &Value) -> CommentsPage {
-    let comments = v["collection"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter(|c| c["id"].as_u64().unwrap_or(0) != 0)
-                .map(parse_comment)
-                .collect()
-        })
-        .unwrap_or_default();
+pub fn parse_comments_page_for_track(v: &Value, track_author_id: Option<u64>) -> CommentsPage {
+    let mut comments = Vec::new();
+    if let Some(items) = v["collection"].as_array() {
+        for item in items {
+            let comment = parse_comment_for_track(item, track_author_id);
+            if comment.id == 0 {
+                continue;
+            }
+            let parent_id = comment.id;
+            let parent_name = comment.username.clone();
+            comments.push(comment);
+            if let Some(replies) = item.get("replies").and_then(|r| r.as_array()) {
+                let mut queue: Vec<(&Value, u64, String)> = replies
+                    .iter()
+                    .map(|r| (r, parent_id, parent_name.clone()))
+                    .collect();
+                let mut guard = 0usize;
+                while let Some((rv, pid, pname)) = queue.pop() {
+                    guard += 1;
+                    if guard > 5000 {
+                        break;
+                    }
+                    let mut reply = parse_comment_for_track(rv, track_author_id);
+                    if reply.id == 0 || reply.id == pid {
+                        continue;
+                    }
+                    if reply.parent_id.is_none() {
+                        reply.parent_id = Some(pid);
+                    }
+                    if reply.reply_to.is_none() {
+                        reply.reply_to = Some(pname.clone());
+                    }
+                    reply.is_reply = true;
+                    let rid = reply.id;
+                    let rname = reply.username.clone();
+                    comments.push(reply);
+                    if let Some(nested) = rv.get("replies").and_then(|r| r.as_array()) {
+                        for child in nested {
+                            queue.push((child, rid, rname.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
     CommentsPage {
         comments,
         next_href: v["next_href"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
     }
+}
+
+/// Parse a `/tracks/{id}/comments` page without track-owner context.
+pub fn parse_comments_page(v: &Value) -> CommentsPage {
+    parse_comments_page_for_track(v, None)
 }
 
 /// Downsample raw SoundCloud waveform samples (an array of 1800+ amplitudes) into `bars`
@@ -1191,18 +1275,40 @@ impl SoundCloudClient {
             ),
         };
         let v = self.get_json(&url, false)?;
-        Ok(parse_comments_page(&v))
+        // The comments payload does not carry the track owner; fetch the track for the author badge.
+        let author_id = self.track(track_id).ok().and_then(|t| t.artist_id.map(|u| u.0));
+        Ok(parse_comments_page_for_track(&v, author_id))
     }
 
     /// Post a timestamped comment as the authenticated user.
     pub fn post_track_comment(&self, track_id: TrackId, body: &str, timestamp_ms: u64) -> Result<Comment, NetError> {
+        self.post_track_comment_reply(track_id, body, timestamp_ms, None)
+    }
+
+    /// Post a timestamped comment, optionally as a reply to `parent_id`.
+    pub fn post_track_comment_reply(
+        &self,
+        track_id: TrackId,
+        body: &str,
+        timestamp_ms: u64,
+        parent_id: Option<u64>,
+    ) -> Result<Comment, NetError> {
         let trimmed = body.trim();
         if trimmed.is_empty() {
             return Err(NetError::Api("комментарий не может быть пустым".into()));
         }
-        let payload = serde_json::json!({ "comment": { "body": trimmed, "timestamp": timestamp_ms } });
+        let mut comment = serde_json::json!({ "body": trimmed, "timestamp": timestamp_ms });
+        if let Some(pid) = parent_id {
+            comment["parent_id"] = serde_json::json!(pid);
+        }
+        let payload = serde_json::json!({ "comment": comment });
         let v = self.post_json(&format!("{API_BASE}/tracks/{}/comments", track_id.0), &payload, true)?;
-        Ok(parse_comment(&v))
+        let mut created = parse_comment(&v);
+        if let Some(pid) = parent_id {
+            created.parent_id = created.parent_id.or(Some(pid));
+            created.is_reply = true;
+        }
+        Ok(created)
     }
 
     /// Download the waveform JSON and reduce its `samples` to `bars` values `0..=100`.
@@ -1830,6 +1936,71 @@ mod tests {
         assert_eq!(page.comments[2].parent_id, Some(55));
         assert_eq!(page.next_href.as_deref(), Some("https://api-v2.soundcloud.com/tracks/9/comments?cursor=abc"));
         assert!(parse_comments_page(&json!({"collection": []})).next_href.is_none());
+    }
+
+    #[test]
+    fn comment_reply_mentions_and_track_author_are_parsed() {
+        // Shape observed live from api-v2 `/tracks/{id}/comments?threaded=1&filter_replies=0`:
+        // flat items with `user_id` and no `parent_id`/`replies`; replies carry `@handle: ...`.
+        let v = json!({
+            "collection": [
+                {"id": 201, "body": "root by owner", "timestamp": 1000, "user_id": 4000,
+                 "user": {"id": 4000, "username": "trackowner", "avatar_url": ""}},
+                {"id": 202, "body": "@trackowner: nice drop", "timestamp": 1300, "user_id": 5000,
+                 "user": {"id": 5000, "username": "listener"}},
+                {"id": 203, "body": "@someone-else no colon", "timestamp": 2500,
+                 "user": {"id": 5001, "username": "other"}},
+                {"id": 204, "body": "Self reply", "timestamp": 3000,
+                 "user": {"id": 4000, "username": "trackowner"}, "self_reply": true}
+            ]
+        });
+        let page = parse_comments_page_for_track(&v, Some(4000));
+        assert_eq!(page.comments.len(), 4);
+        assert_eq!(page.comments[0].user_id, Some(4000));
+        assert!(page.comments[0].is_track_author);
+        assert!(!page.comments[0].is_reply);
+        assert_eq!(page.comments[1].user_id, Some(5000));
+        assert!(!page.comments[1].is_track_author);
+        assert!(page.comments[1].is_reply);
+        assert_eq!(page.comments[1].reply_to.as_deref(), Some("trackowner"));
+        assert_eq!(page.comments[1].parent_id, None);
+        assert_eq!(page.comments[2].reply_to.as_deref(), Some("someone-else"));
+        assert!(page.comments[2].is_reply);
+        assert!(page.comments[3].is_reply);
+        assert!(page.comments[3].is_track_author);
+        assert_eq!(page.comments[0].avatar_url, None);
+
+        assert_eq!(extract_reply_handle("@alice hello"), Some("alice".into()));
+        assert_eq!(extract_reply_handle("  @bob-1: hi"), Some("bob-1".into()));
+        assert_eq!(extract_reply_handle("@"), None);
+        assert_eq!(extract_reply_handle("no mention @alice"), None);
+    }
+
+    #[test]
+    fn nested_comment_replies_get_parent_id_and_reply_to() {
+        let v = json!({
+            "collection": [
+                {"id": 300, "body": "parent", "timestamp": 500,
+                 "user": {"id": 1, "username": "alice"},
+                 "replies": [
+                    {"id": 301, "body": "child", "timestamp": 900,
+                     "user": {"id": 2, "username": "bob"},
+                     "replies": [{"id": 302, "body": "grandchild", "timestamp": 1200,
+                                  "user": {"id": 3, "username": "carol"}}]}
+                 ]}
+            ]
+        });
+        let page = parse_comments_page_for_track(&v, Some(1));
+        assert_eq!(page.comments.len(), 3);
+        assert_eq!(page.comments[0].id, 300);
+        assert!(page.comments[0].is_track_author);
+        assert_eq!(page.comments[1].id, 301);
+        assert_eq!(page.comments[1].parent_id, Some(300));
+        assert_eq!(page.comments[1].reply_to.as_deref(), Some("alice"));
+        assert!(page.comments[1].is_reply);
+        assert_eq!(page.comments[2].id, 302);
+        assert_eq!(page.comments[2].parent_id, Some(301));
+        assert_eq!(page.comments[2].reply_to.as_deref(), Some("bob"));
     }
 
     #[test]

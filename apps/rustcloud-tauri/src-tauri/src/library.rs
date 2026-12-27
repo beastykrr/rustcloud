@@ -415,6 +415,7 @@ pub async fn post_track_comment(
     track_id: u64,
     body: String,
     timestamp_ms: u64,
+    parent_id: Option<u64>,
 ) -> Result<Comment, String> {
     if track_id == 0 {
         return Err("Некорректный идентификатор трека".into());
@@ -423,7 +424,9 @@ pub async fn post_track_comment(
         return Err("Комментарий не может быть пустым".into());
     }
     let client = state.client.clone();
-    tauri::async_runtime::spawn_blocking(move || client.post_track_comment(TrackId(track_id), &body, timestamp_ms))
+    tauri::async_runtime::spawn_blocking(move || {
+        client.post_track_comment_reply(TrackId(track_id), &body, timestamp_ms, parent_id)
+    })
         .await
         .map_err(|e| format!("Не удалось отправить комментарий: {e}"))?
         .map_err(|e| net_error("Не удалось отправить комментарий", e))

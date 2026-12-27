@@ -104,8 +104,13 @@ export function ThemesView({
           </div>
         </div>
 
-        <div className="theme-field">
-          <div className="theme-field-label">Акцентный цвет</div>
+        <div className={`theme-field accent-field${theme.dynamicCover ? ' manual-muted' : ''}`}>
+          <div className="theme-field-label">
+            Акцентный цвет
+            {theme.dynamicCover && (
+              <span className="field-note"> · запасной акцент, пока обложка не задаёт свой</span>
+            )}
+          </div>
           <div className="swatch-row">
             {ACCENT_SWATCHES.map((swatch) => {
               const active = currentSeed === swatch.hex.toUpperCase();
@@ -115,7 +120,7 @@ export function ThemesView({
                 <button
                   key={swatch.hex}
                   type="button"
-                  className={`accent-swatch${active ? ' active' : ''}`}
+                  className={`accent-swatch${active ? ' active' : ''}${theme.dynamicCover ? ' standby' : ''}`}
                   style={{ background: swatch.hex }}
                   title={`${swatch.name} · ${swatch.hex}`}
                   aria-label={`${swatch.name} ${swatch.hex}`}
@@ -130,7 +135,10 @@ export function ThemesView({
                 </button>
               );
             })}
-            <label className="custom-color" title="Свой цвет (HEX)">
+            <label
+              className={`custom-color${theme.dynamicCover ? ' standby' : ''}`}
+              title="Свой цвет (HEX)"
+            >
               <input
                 type="color"
                 value={hexToColorInput(currentSeed)}

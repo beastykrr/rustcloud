@@ -44,7 +44,11 @@ export interface Comment {
   created_at: string | null;
   username: string;
   avatar_url: string | null;
+  user_id: number | null;
+  is_track_author: boolean;
   parent_id: number | null;
+  is_reply: boolean;
+  reply_to: string | null;
 }
 
 export interface CommentsPage {

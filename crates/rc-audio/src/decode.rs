@@ -290,7 +290,7 @@ impl StreamDecoder {
                     let mut l = self.scratch[base];
                     let mut r = self.scratch[base + 1];
                     if stride >= 3 {
-                        let c = self.scratch[base + 2] * 0.7071;
+                        let c = self.scratch[base + 2] * std::f32::consts::FRAC_1_SQRT_2;
                         l += c;
                         r += c;
                     }

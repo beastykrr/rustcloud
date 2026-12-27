@@ -100,7 +100,16 @@ pub struct Comment {
     pub created_at: Option<String>,
     pub username: String,
     pub avatar_url: Option<String>,
+    /// SoundCloud user id of the comment author (`user.id` / top-level `user_id`).
+    pub user_id: Option<u64>,
+    /// True when the comment author is the track owner.
+    pub is_track_author: bool,
+    /// Parent comment id when the API provides one (`parent_id` / `reply_to.id`).
     pub parent_id: Option<u64>,
+    /// True for replies, either explicit (`parent_id`) or inferred from a leading `@handle`.
+    pub is_reply: bool,
+    /// Username or `@handle` this comment replies to, when known.
+    pub reply_to: Option<String>,
 }
 
 /// One page of track comments; `next_href` is the cursor URL for the next page.

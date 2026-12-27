@@ -122,6 +122,16 @@ export default function App() {
   const [extractedColor, setExtractedColor] = useState<string | null>(null);
   const colorCache = useRef<Map<string, string>>(new Map());
   const extractSeq = useRef(0);
+  const rememberArtworkColor = (key: string, hex: string) => {
+    const cache = colorCache.current;
+    if (cache.has(key)) cache.delete(key);
+    while (cache.size >= 256) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+    cache.set(key, hex);
+  };
 
   // ---- themes / custom CSS --------------------------------------------------------------
   const [cssFiles, setCssFiles] = useState<string[]>([]);
@@ -446,7 +456,7 @@ export default function App() {
       .extractArtworkColor(artworkFull)
       .then(([r, g, b]) => {
         const hex = rgbToHex([r, g, b]);
-        colorCache.current.set(artworkFull, hex);
+        rememberArtworkColor(artworkFull, hex);
         if (extractSeq.current === seq) setExtractedColor(hex);
       })
       .catch(() => {
