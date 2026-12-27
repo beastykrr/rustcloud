@@ -17,3 +17,9 @@ rc-net = { workspace = true }
 rc-cache = { workspace = true }
 rc-audio = { workspace = true }
 rc-player = { workspace = true }
+
+[features]
+# Production builds must serve the embedded frontend from `dist/` instead of
+# connecting to `devUrl` (localhost). `tauri`'s build script sets `dev = !custom-protocol`.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
