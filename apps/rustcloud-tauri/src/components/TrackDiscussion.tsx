@@ -110,7 +110,7 @@ export function DiscussionList({track,d,connected,seek}:{track:Track;d:Discussio
     </article>;
   };
   return <section className="rp-discussion" aria-label="Комментарии">
-    <div className="rp-section-head"><h2>{d.count} комментариев</h2><select aria-label="Порядок комментариев" value={sort} onChange={e=>setSort(e.target.value)}>
+    <div className="rp-section-head"><h2>Комментарии <span className="rp-section-count">{d.count}</span></h2><select aria-label="Порядок комментариев" value={sort} onChange={e=>setSort(e.target.value)}>
       <option value="new">Новые</option><option value="time">По таймкоду</option><option value="threads">Сначала ветки</option></select></div>
     {d.loading && <p className="rp-state" role="status">Загружаем комментарии…</p>}
     {!d.loading && !d.error && !threads.length && <p className="rp-state">Комментариев пока нет.</p>}
