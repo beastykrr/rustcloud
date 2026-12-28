@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { INITIAL_NAV, navigateTo, back, forward } from './navigation';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { api, errText } from './api';
 import { artworkUrl } from './artwork';
@@ -32,12 +33,14 @@ import { HomeView } from './components/HomeView';
 import { SettingsView } from './components/SettingsView';
 import { usePlayerHotkeys } from './usePlayerHotkeys';
 import { FeedView } from './components/FeedView';
-import { PlaylistView } from './components/PlaylistView';
+import { CollectionPage } from './components/CollectionPage';
+import { ArtistPage } from './components/ArtistPage';
+import { DetailNavigation } from './detailNavigation';
 import { SearchView } from './components/SearchView';
 import { ThemesView } from './components/ThemesView';
 import { PlayerBar } from './components/PlayerBar';
-import { TrackPanel } from './components/TrackPanel';
-import { EqPanel } from './components/EqPanel';
+import { TrackPage } from './components/TrackPage';
+import { EqualizerView } from './components/EqualizerView';
 import { QueueDrawer } from './components/QueueDrawer';
 import { Toasts } from './components/Toasts';
 
@@ -47,6 +50,8 @@ const DEFAULT_THEME: ThemeSettings = {
   seedColor: '#FF5500',
   tintStrength: 45,
   customCssName: '',
+  surfaceStyle: 'flat',
+  animations_enabled: true,
 };
 
 const DEFAULT_PREFERENCES: PlaybackPreferences = {
@@ -69,48 +74,14 @@ function preferencesFromState(loaded: AppState): PlaybackPreferences {
   };
 }
 
-interface NavState {
-  view: AppView;
-  back: AppView[];
-  forward: AppView[];
-}
-
-const INITIAL_NAV: NavState = { view: { name: 'library' }, back: [], forward: [] };
-
-function sameView(a: AppView, b: AppView): boolean {
-  if (a.name !== b.name) return false;
-  if (a.name === 'playlist' && b.name === 'playlist') return a.id === b.id;
-  if (a.name === 'search' && b.name === 'search') return a.query === b.query;
-  return true;
-}
-
 export default function App() {
   // ---- navigation -----------------------------------------------------------------------
-  const [nav, setNav] = useState<NavState>(INITIAL_NAV);
+  const [nav, setNav] = useState(INITIAL_NAV);
   const [libSub, setLibSub] = useState<LibrarySub>('overview');
 
-  const navigate = useCallback((next: AppView) => {
-    setNav((prev) => {
-      if (sameView(prev.view, next)) return prev;
-      return { view: next, back: [...prev.back.slice(-29), prev.view], forward: [] };
-    });
-  }, []);
-
-  const goBack = useCallback(() => {
-    setNav((prev) => {
-      if (prev.back.length === 0) return prev;
-      const previous = prev.back[prev.back.length - 1];
-      return { view: previous, back: prev.back.slice(0, -1), forward: [prev.view, ...prev.forward] };
-    });
-  }, []);
-
-  const goForward = useCallback(() => {
-    setNav((prev) => {
-      if (prev.forward.length === 0) return prev;
-      const next = prev.forward[0];
-      return { view: next, back: [...prev.back, prev.view], forward: prev.forward.slice(1) };
-    });
-  }, []);
+  const navigate = useCallback((next: AppView) => setNav(prev => navigateTo(prev, next)), []);
+  const goBack = useCallback(() => setNav(back), []);
+  const goForward = useCallback(() => setNav(forward), []);
 
   // ---- core state -----------------------------------------------------------------------
   const [booted, setBooted] = useState(false);
@@ -125,13 +96,13 @@ export default function App() {
   const [history, setHistory] = useState<HistoryEntry[]>([]);
 
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
-  const [eqOpen, setEqOpen] = useState(false);
+  const eqOpen = nav.view.name === 'equalizer';
   const [queueOpen, setQueueOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeq = useRef(0);
 
   const [eqGains, setEqGains] = useState<number[]>(() => new Array(10).fill(0));
-  const eqDragging = useRef(false);
+
   const lastSnapError = useRef<string | null>(null);
 
   const [profileModalOpen, setProfileModalOpen] = useState(false);
@@ -153,7 +124,7 @@ export default function App() {
   const [feedError, setFeedError] = useState<string | null>(null);
   const [feedReload, setFeedReload] = useState(0);
 
-  const [panelTrack, setPanelTrack] = useState<Track | null>(null);
+  const [detailRevision, setDetailRevision] = useState(0);
 
   const [extractedColor, setExtractedColor] = useState<string | null>(null);
   const colorCache = useRef<Map<string, string>>(new Map());
@@ -179,6 +150,7 @@ export default function App() {
   const [queryInput, setQueryInput] = useState('');
   const [searchedQuery, setSearchedQuery] = useState('');
   const [results, setResults] = useState<Track[]>([]);
+  const [collectionResults, setCollectionResults] = useState<Playlist[]>([]);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const searchSeq = useRef(0);
@@ -232,13 +204,11 @@ export default function App() {
       if (next.errors && next.errors.length > 0) {
         next.errors.forEach((message) => pushToast('error', message));
       }
-      if (!eqDragging.current) {
-        setEqGains((prev) => {
-          const same =
-            prev.length === 10 && prev.every((value, index) => Math.abs(value - (next.eq_gains[index] ?? 0)) < 0.01);
-          return same ? prev : Array.from(next.eq_gains);
-        });
-      }
+      setEqGains((prev) => {
+        const same =
+          prev.length === 10 && prev.every((value, index) => Math.abs(value - (next.eq_gains[index] ?? 0)) < 0.01);
+        return same ? prev : Array.from(next.eq_gains);
+      });
     },
     [pushToast],
   );
@@ -270,14 +240,12 @@ export default function App() {
       if (payload.errors && payload.errors.length > 0) {
         payload.errors.forEach((message) => pushToast('error', message));
       }
-      if (!eqDragging.current) {
-        setEqGains((prev) => {
-          const same =
-            prev.length === 10 &&
-            prev.every((value, index) => Math.abs(value - (payload.eq_gains[index] ?? 0)) < 0.01);
-          return same ? prev : Array.from(payload.eq_gains);
-        });
-      }
+      setEqGains((prev) => {
+        const same =
+          prev.length === 10 &&
+          prev.every((value, index) => Math.abs(value - (payload.eq_gains[index] ?? 0)) < 0.01);
+        return same ? prev : Array.from(payload.eq_gains);
+      });
       setSnapshot((prev) => ({
         spectrum: prev?.spectrum ?? [],
         ...payload,
@@ -320,14 +288,22 @@ export default function App() {
 
   // ---- library / discover ---------------------------------------------------------------
   const librarySeq = useRef(0);
+  const libraryEdits = useRef<{userId:number; updates: Map<number,{track:Track; liked:boolean}>} | null>(null);
   const loadLibrary = useCallback(
     async (userId: number, force = false) => {
       const seq = ++librarySeq.current;
+      const edits = {userId, updates: new Map<number,{track:Track; liked:boolean}>()};
+      libraryEdits.current = edits;
+      const reconcile = (value: ProfileLibrary): ProfileLibrary => {
+        if (!edits.updates.size) return value;
+        const added = Array.from(edits.updates.values()).filter(e => e.liked).map(e => e.track);
+        return {...value, likes:[...added, ...value.likes.filter(t => !edits.updates.has(t.id))]};
+      };
       setLibraryLoading(true);
       try {
         const next = force ? await api.refreshProfileLibrary(userId) : await api.getProfileLibrary(userId);
         if (librarySeq.current !== seq) return;
-        setLibrary(next);
+        setLibrary(reconcile(next));
         if (next.errors && next.errors.length > 0) {
           next.errors.forEach((message) => pushToast('error', message));
         }
@@ -336,7 +312,7 @@ export default function App() {
           try {
             const fresh = await api.refreshProfileLibrary(userId);
             if (librarySeq.current !== seq) return;
-            setLibrary(fresh);
+            setLibrary(reconcile(fresh));
             if (fresh.errors && fresh.errors.length > 0) {
               fresh.errors.forEach((message) => pushToast('error', message));
             }
@@ -349,7 +325,7 @@ export default function App() {
         setLibrary(null);
         pushToast('error', errText(err));
       } finally {
-        if (librarySeq.current === seq) setLibraryLoading(false);
+        if (librarySeq.current === seq) { libraryEdits.current = null; setLibraryLoading(false); }
       }
     },
     [pushToast],
@@ -560,6 +536,11 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [booted, hasSnapshot, theme, profile, snapshot?.volume, snapshot?.eq_enabled, eqGains]);
 
+  useEffect(() => {
+    document.documentElement.dataset.surface = theme.surfaceStyle ?? 'flat';
+    document.documentElement.dataset.motion = theme.animations_enabled === false ? 'off' : 'on';
+  }, [theme.surfaceStyle, theme.animations_enabled]);
+
   // ---- theme application + dynamic cover colour -----------------------------------------
   useEffect(() => {
     const seed = theme.dynamicCover && extractedColor ? extractedColor : theme.seedColor;
@@ -716,32 +697,32 @@ export default function App() {
   }, [refreshThemes, theme.customCssName, pushToast]);
 
   // ---- search ---------------------------------------------------------------------------
-  const runSearch = useCallback(
-    async (raw: string) => {
-      const q = raw.trim();
-      if (!q) return;
-      setQueryInput(q);
-      navigate({ name: 'search', query: q });
-      const seq = ++searchSeq.current;
-      setSearchedQuery(q);
-      setSearching(true);
-      setSearchError(null);
-      try {
-        const tracks = await api.searchTracks(q);
-        if (searchSeq.current !== seq) return;
-        setResults(tracks);
-      } catch (err) {
-        if (searchSeq.current !== seq) return;
-        const message = errText(err);
-        setSearchError(message);
-        setResults([]);
-        pushToast('error', message);
-      } finally {
-        if (searchSeq.current === seq) setSearching(false);
-      }
-    },
-    [navigate, pushToast],
-  );
+  const searchQuery = nav.view.name === 'search' ? nav.view.query : null;
+  const [searchRevision, setSearchRevision] = useState(0);
+  const runSearch = useCallback((raw: string) => {
+    const query = raw.trim();
+    if (!query) return;
+    navigate({ name: 'search', query });
+  }, [navigate]);
+  useEffect(() => {
+    if (!searchQuery || !windowVisible) return;
+    const seq = ++searchSeq.current;
+    const current = () => searchSeq.current === seq;
+    setQueryInput(searchQuery);
+    setSearchedQuery(searchQuery);
+    setResults([]);
+    setCollectionResults([]);
+    setSearching(true);
+    setSearchError(null);
+    const tracks = api.searchTracks(searchQuery).then(value => {
+      if (current()) setResults(value);
+    }).catch(err => { if (current()) setSearchError(errText(err)); });
+    const collections = api.searchCollections(searchQuery).then(value => {
+      if (current()) setCollectionResults(value);
+    }).catch(err => { if (current()) pushToast('error', 'Поиск коллекций: ' + errText(err)); });
+    void Promise.all([tracks, collections]).finally(() => { if (current()) setSearching(false); });
+    return () => { ++searchSeq.current; };
+  }, [searchQuery, searchRevision, windowVisible, pushToast]);
 
   // ---- home -----------------------------------------------------------------------------
   const selectHome = useCallback(
@@ -790,7 +771,7 @@ export default function App() {
         setResults([]);
         setSearchError(null);
         setSearching(false);
-        setPanelTrack(null);
+        setCollectionResults([]);
         homeSeq.current += 1;
         homeDataSeq.current += 1;
         setHomeResults(null);
@@ -804,7 +785,6 @@ export default function App() {
         setDiscoverLoading(false);
         return;
       }
-      if (nav.view.name === 'search' && searchedQuery) void runSearch(searchedQuery);
       if (nav.view.name === 'home' && (homeQuery || homeArtist)) void selectHome(homeQuery, homeLabel, homeArtist ?? undefined);
     })
       .then((fn) => {
@@ -816,7 +796,7 @@ export default function App() {
       disposed = true;
       if (unlisten) unlisten();
     };
-  }, [nav.view, searchedQuery, homeQuery, homeLabel, homeArtist, runSearch, selectHome]);
+  }, [nav.view, homeQuery, homeLabel, homeArtist, selectHome]);
 
   // ---- playlist -------------------------------------------------------------------------
   const playlistViewId = nav.view.name === 'playlist' ? nav.view.id : null;
@@ -1109,7 +1089,7 @@ export default function App() {
     }
   }, [snapshot?.volume, setVolume]);
   usePlayerHotkeys({
-    enabled: booted && windowVisible && !profileModalOpen && !eqOpen && !panelTrack,
+    enabled: booted && windowVisible && !profileModalOpen,
     onSearch: () => {
       const input = document.querySelector<HTMLInputElement>('.nav-search input');
       input?.focus();
@@ -1178,66 +1158,39 @@ export default function App() {
     }
   }, [pushToast]);
 
-  // ---- equaliser ------------------------------------------------------------------------
-  const eqSetEnabled = useCallback(
-    async (on: boolean) => {
-      try {
-        await api.eqSetEnabled(on);
-      } catch (err) {
-        pushToast('error', errText(err));
-      }
-    },
-    [pushToast],
-  );
-
-  const eqSetBand = useCallback(
-    (index: number, gain: number) => {
-      setEqGains((prev) => {
-        const next = [...prev];
-        next[index] = gain;
-        return next;
-      });
-      api.eqSetBand(index, gain).catch((err) => pushToast('error', errText(err)));
-    },
-    [pushToast],
-  );
-
-  const eqApplyPreset = useCallback(
-    (key: string) => {
-      const preset = EQ_PRESETS.find((item) => item.key === key);
-      if (preset) setEqGains([...preset.gains]);
-      api.eqApplyPreset(key).catch((err) => pushToast('error', errText(err)));
-    },
-    [pushToast],
-  );
-
-  const eqReset = useCallback(() => {
-    setEqGains(new Array(10).fill(0));
-    api.eqReset().catch((err) => pushToast('error', errText(err)));
-  }, [pushToast]);
-
-  // ---- local likes / history ------------------------------------------------------------
-  const toggleLike = useCallback(async () => {
-    if (!currentTrack) return;
+  // The backend owns authenticated writes; never show a remote success before it confirms.
+  const likedIds = useMemo(() => {
+    const ids = new Set(localLikes.map(t => t.id));
+    if (accountStatus?.connected && accountStatus.user_id === profile?.user_id) {
+      for (const t of library?.likes ?? []) ids.add(t.id);
+    }
+    return ids;
+  }, [localLikes, accountStatus, profile?.user_id, library?.likes]);
+  const isTrackLiked = useCallback((track: Track) => likedIds.has(track.id), [likedIds]);
+  const likeInFlight = useRef(new Set<number>());
+  const toggleLike = useCallback(async (track: Track) => {
+    if (likeInFlight.current.has(track.id)) return;
+    likeInFlight.current.add(track.id);
     try {
-      const liked = await api.toggleLocalLike(currentTrack);
-      setLocalLikes((prev) =>
-        liked
-          ? [currentTrack, ...prev.filter((track) => track.id !== currentTrack.id)]
-          : prev.filter((track) => track.id !== currentTrack.id),
-      );
-      pushToast('info', liked ? `Добавлено в лайки: ${currentTrack.title}` : `Убрано из лайков: ${currentTrack.title}`);
-      // Mirror to the SoundCloud account when OAuth is connected (best-effort).
-      const account = accountStatus;
-      if (account?.connected && account.user_id && currentTrack.id > 0) {
-        api.setTrackLike(account.user_id, currentTrack.id, liked).catch((err) => {
-          pushToast('error', `SoundCloud: ${errText(err)}`);
-        });
+      const liked = await api.toggleLike(track, !isTrackLiked(track));
+      const update = (list: Track[]) => liked
+        ? [track, ...list.filter(t => t.id !== track.id)]
+        : list.filter(t => t.id !== track.id);
+      setLocalLikes(update);
+      if (accountStatus?.connected && accountStatus.user_id === profile?.user_id) {
+        if (libraryEdits.current?.userId === accountStatus.user_id) {
+          libraryEdits.current?.updates.set(track.id, {track, liked});
+        }
+        setLibrary(prev => prev && ({...prev, likes: update(prev.likes)}));
       }
+      const scope = accountStatus?.connected ? 'SoundCloud' : 'локально';
+      pushToast('info', (liked ? 'Добавлено в лайки' : 'Убрано из лайков') + ' (' + scope + '): ' + track.title);
     } catch (err) {
       pushToast('error', errText(err));
+    } finally {
+      likeInFlight.current.delete(track.id);
     }
-  }, [currentTrack, accountStatus, pushToast]);
+  }, [isTrackLiked, accountStatus, profile?.user_id, pushToast]);
 
   const clearHistory = useCallback(async () => {
     try {
@@ -1266,14 +1219,15 @@ export default function App() {
       else void loadHomeData(true);
       return;
     }
-    if (view.name === 'themes') {
+    if (view.name === 'settings') {
       void reloadCss();
       return;
     }
     if (view.name === 'search') {
-      void runSearch(searchedQuery || view.query);
+      setSearchRevision(r => r + 1);
       return;
     }
+    if (view.name === 'track' || view.name === 'artist' || view.name === 'equalizer') setDetailRevision(r => r + 1);
     if (view.name === 'playlist') {
       setPlaylistReload((value) => value + 1);
     }
@@ -1304,27 +1258,29 @@ export default function App() {
   }, [localLikes, library?.likes]);
 
   // ---- derived --------------------------------------------------------------------------
-  const isLiked = useMemo(
-    () => !!currentTrack && localLikes.some((track) => track.id === currentTrack.id),
-    [currentTrack, localLikes],
-  );
-  const activePreset =
-    EQ_PRESETS.find((preset) => preset.gains.every((gain, index) => Math.abs(gain - (eqGains[index] ?? 0)) < 0.05))
-      ?.key ?? null;
-  const activeTab: NavTab | null =
-    nav.view.name === 'home' ||
-    nav.view.name === 'feed' ||
-    nav.view.name === 'library' ||
-    nav.view.name === 'themes'
-      ? nav.view.name
-      : nav.view.name === 'playlist'
-        ? 'library'
-        : null;
+  const isLiked = !!currentTrack && isTrackLiked(currentTrack);
+  const openTrack = useCallback((track: Track) => { setQueueOpen(false); navigate({name: 'track', track}); }, [navigate]);
+  const openArtist = useCallback((id: number) => { setQueueOpen(false); navigate({name: 'artist', id}); }, [navigate]);
+  const openCollection = useCallback((item: Playlist) => navigate({name: 'playlist', id: item.id}), [navigate]);
+  const openEq = useCallback(() => navigate({name: 'equalizer'}), [navigate]);
+  const detailLinks = useMemo(() => ({openTrack, openArtist}), [openTrack, openArtist]);
+  const activeTab: NavTab | null = ['home','feed','library','equalizer','settings'].includes(nav.view.name)
+    ? nav.view.name as NavTab : nav.view.name === 'playlist' ? 'library' : null;
+  const [eqLabel, setEqLabel] = useState('EQ');
+  useEffect(() => {
+    if (nav.view.name !== 'track') return;
+    let live = true;
+    api.getEqSettings().then(s => {
+      if (live) setEqLabel(s.enabled ? (EQ_PRESETS.find(p => p.key === s.preset)?.label || s.preset || 'Свой') : 'Выкл');
+    }).catch(() => { if (live) setEqLabel('EQ'); });
+    return () => { live = false; };
+  }, [nav.view, eqEnabled]);
+  const routeKey = nav.view.name === 'track' ? 'track:' + nav.view.track.id
+    : nav.view.name === 'artist' || nav.view.name === 'playlist' ? nav.view.name + ':' + nav.view.id
+    : nav.view.name === 'search' ? 'search:' + nav.view.query : nav.view.name;
 
-  // ---- track panel / comments -----------------------------------------------------------
-  const openTrack = useCallback((track: Track) => {
-    setPanelTrack(track);
-  }, []);
+  const mainElement = useRef<HTMLElement>(null);
+  useLayoutEffect(() => { if (mainElement.current) mainElement.current.scrollTop = 0; }, [routeKey]);
 
   const seekToTrack = useCallback(
     async (track: Track, ms: number) => {
@@ -1345,7 +1301,7 @@ export default function App() {
   );
 
   return (
-    <div className="app-shell">
+    <DetailNavigation.Provider value={detailLinks}><div className="app-shell">
       <TitleBar
         canBack={nav.back.length > 0}
         canForward={nav.forward.length > 0}
@@ -1367,11 +1323,11 @@ export default function App() {
         eqEnabled={eqEnabled}
         queueOpen={queueOpen}
         queueCount={queueCount}
-        onToggleEq={() => setEqOpen((open) => !open)}
+        onToggleEq={openEq}
         onToggleQueue={() => setQueueOpen((open) => !open)}
       />
 
-      <main className="app-main">
+      <main ref={mainElement} className="app-main">
         {oauthExpired && (
           <div className="oauth-banner" role="alert">
             <span className="oauth-banner-text">
@@ -1387,7 +1343,7 @@ export default function App() {
             </div>
           </div>
         )}
-        <div className="sheet">
+        <div className="sheet" key={routeKey}>
           {nav.view.name === 'library' && (
             <LibraryView
               sub={libSub}
@@ -1409,7 +1365,7 @@ export default function App() {
               onOpenPlaylist={(id) => navigate({ name: 'playlist', id })}
               onConnectProfile={() => setProfileModalOpen(true)}
               onClearHistory={() => void clearHistory()}
-              onSearch={(query) => void runSearch(query)}
+              onArtist={openArtist}
               onPlayAll={playAll}
               onShuffle={shufflePlay}
               onRefreshLibrary={() => {
@@ -1446,7 +1402,7 @@ export default function App() {
               history={history}
               username={profile?.username ?? null}
               onOpenLikes={() => { setLibSub('likes'); navigate({ name: 'library' }); }}
-              onOpenArtist={(artist) => void selectHome(null, artist.username, artist)}
+              onOpenArtist={(artist) => openArtist(artist.id)}
               onOpenMix={(mix) => void openHomeMix(mix)}
               onRefresh={() => void loadHomeData(true)}
               homeLoading={homeDataLoading}
@@ -1474,14 +1430,11 @@ export default function App() {
               username={profile?.username ?? null}
               device={snapshot?.device ?? null}
               onSavePreferences={savePreferences}
-              onOpenEq={() => setEqOpen(true)}
+              onOpenEq={openEq}
               onLogin={() => setProfileModalOpen(true)}
               onLogout={logoutOauth}
-            />
-          )}
-
-          {nav.view.name === 'themes' && (
-            <ThemesView
+              themes={<ThemesView
+              hardwareAcceleration={preferences.hardware_acceleration}
               theme={theme}
               extractedColor={extractedColor}
               onThemeChange={updateTheme}
@@ -1494,11 +1447,14 @@ export default function App() {
               onOpenFolder={() => void openThemesFolder()}
               onReloadCss={() => void reloadCss()}
               onRefreshThemes={() => void refreshThemesList()}
+              />}
             />
           )}
 
           {nav.view.name === 'search' && (
             <SearchView
+              collections={collectionResults}
+              onCollection={openCollection}
               searchedQuery={searchedQuery}
               results={results}
               searching={searching}
@@ -1519,23 +1475,28 @@ export default function App() {
           )}
 
           {nav.view.name === 'playlist' && (
-            <PlaylistView
-              playlist={playlist}
-              loading={playlistLoading}
-              error={playlistError}
-              activeTrackId={activeTrackId}
-              playing={playing}
-              positionMs={snapshot?.position_ms ?? 0}
-              durationMs={snapshot?.duration_ms ?? 0}
-              onRetry={() => setPlaylistReload((value) => value + 1)}
-              onPlayAll={playAll}
-              onPlayContext={playContextAt}
-              onTogglePause={() => void togglePause()}
-              onSeek={(ms) => void seek(ms)}
-              onEnqueue={(track) => void enqueueTrack(track)}
-              onPlayNext={(track) => void playNext(track)}
-              onOpenTrack={openTrack}
-            />
+            <CollectionPage playlist={playlist?.id === nav.view.id ? playlist : null}
+              loading={playlistLoading} error={playlistError} activeTrackId={activeTrackId} playing={playing}
+              onRetry={() => setPlaylistReload(v => v + 1)} onPlayContext={playContextAt} onTogglePause={togglePause}
+              onTrack={openTrack} onArtist={openArtist} onEnqueue={enqueueTrack} onLike={toggleLike}
+              isLiked={isTrackLiked} onToast={pushToast}/>
+          )}
+          {windowVisible && nav.view.name === 'track' && (
+            <TrackPage key={detailRevision} track={nav.view.track} isCurrent={activeTrackId === nav.view.track.id}
+              playing={playing} positionMs={snapshot?.position_ms ?? 0} durationMs={snapshot?.duration_ms ?? 0}
+              oauthConnected={!!accountStatus?.connected} liked={isTrackLiked(nav.view.track)} eqLabel={eqLabel}
+              onLike={toggleLike} onPlay={playTrack} onTogglePause={togglePause} onSeekTo={seekToTrack}
+              onOpenExternal={openExternal} onEnqueue={enqueueTrack} onPlayNext={playNext}
+              onArtist={openArtist} onTrack={openTrack} onEqualizer={openEq} onToast={pushToast}/>
+          )}
+          {windowVisible && nav.view.name === 'artist' && (
+            <ArtistPage key={detailRevision} artistId={nav.view.id} oauthConnected={!!accountStatus?.connected}
+              onTrack={openTrack} onCollection={openCollection} onPlayContext={playContextAt}
+              activeTrackId={activeTrackId} playing={playing} onTogglePause={togglePause}
+              onEnqueue={enqueueTrack} onLike={toggleLike} isLiked={isTrackLiked} onToast={pushToast}/>
+          )}
+          {windowVisible && nav.view.name === 'equalizer' && (
+            <EqualizerView key={detailRevision} playing={playing}/>
           )}
         </div>
       </main>
@@ -1548,6 +1509,7 @@ export default function App() {
         queueOpen={queueOpen}
         liked={isLiked}
         showVisualizer={preferences.show_visualizer}
+        suspendMiniSpectrum={eqOpen || !windowVisible}
         onToggleVisualizer={() => void toggleVisualizer()}
         onTogglePause={() => void togglePause()}
         onNext={() => void playerNext()}
@@ -1556,49 +1518,13 @@ export default function App() {
         onVolume={setVolume}
         onToggleShuffle={() => void toggleShuffle()}
         onCycleRepeat={() => void cycleRepeat()}
-        onToggleEq={() => setEqOpen((open) => !open)}
+        onToggleEq={openEq}
         onToggleQueue={() => setQueueOpen((open) => !open)}
-        onToggleLike={() => void toggleLike()}
+        onToggleLike={() => { if (currentTrack) void toggleLike(currentTrack); }}
         onOpenTrack={() => {
-          if (currentTrack) setPanelTrack(currentTrack);
+          if (currentTrack) openTrack(currentTrack);
         }}
       />
-
-      {panelTrack && (
-        <TrackPanel
-          key={panelTrack.id}
-          track={panelTrack}
-          isCurrent={activeTrackId === panelTrack.id}
-          playing={playing}
-          positionMs={snapshot?.position_ms ?? 0}
-          durationMs={snapshot?.duration_ms ?? 0}
-          oauthConnected={!!accountStatus?.connected}
-          onClose={() => setPanelTrack(null)}
-          onPlay={(track) => void playTrack(track)}
-          onTogglePause={() => void togglePause()}
-          onSeekTo={(track, ms) => void seekToTrack(track, ms)}
-          onOpenExternal={(url) => void openExternal(url)}
-        />
-      )}
-
-      {eqOpen && (
-        <EqPanel
-          enabled={eqEnabled}
-          gains={eqGains}
-          activePreset={activePreset}
-          onToggleEnabled={(on) => void eqSetEnabled(on)}
-          onBandChange={eqSetBand}
-          onBandDragStart={() => {
-            eqDragging.current = true;
-          }}
-          onBandDragEnd={() => {
-            eqDragging.current = false;
-          }}
-          onApplyPreset={eqApplyPreset}
-          onReset={eqReset}
-          onClose={() => setEqOpen(false)}
-        />
-      )}
 
       <QueueDrawer
         open={queueOpen}
@@ -1626,6 +1552,6 @@ export default function App() {
       />
 
       <Toasts items={toasts} onDismiss={dismissToast} />
-    </div>
+    </div></DetailNavigation.Provider>
   );
 }

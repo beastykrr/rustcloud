@@ -1,4 +1,6 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
+import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
+import type { Track } from '../src/types.ts';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
@@ -150,4 +152,101 @@ test('every frontend invoke matches its registered Tauri command and wire argume
     visit(source);
   }
   assert.deepEqual([...called].sort(), [...registered].sort(), 'Missing frontend wrapper for a registered command');
+});
+
+// No desktop, network or real account: call the production wrappers against
+// Tauri's own mock bridge, and capture the exact requests received on the wire.
+async function bridge(t: TestContext, handler: Parameters<typeof mockIPC>[0]) {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { value: {}, configurable: true });
+  t.after(() => {
+    try { clearMocks(); }
+    finally {
+      if (previous) Object.defineProperty(globalThis, 'window', previous);
+      else Reflect.deleteProperty(globalThis, 'window');
+    }
+  });
+  mockIPC(handler);
+  return (await import('../src/api.ts')).api;
+}
+
+const testTrack: Track = {
+  id: 71, title: 'Fixture', artist: 'Fixture artist', artist_id: 99, artwork_url: null,
+  avatar_url: null, duration_ms: 1400, permalink_url: 'https://soundcloud.com/sample/fixture',
+  genre: null, description: null, playback_count: null, likes_count: 0, created_at: null,
+  streamable: false, access: 'unavailable', waveform_url: null, label_name: null, explicit: false,
+};
+
+test('social IPC preserves track identity, explicit desired state and OAuth errors', async t => {
+  const calls: Array<[string, unknown]> = [];
+  const api = await bridge(t, (cmd, payload) => {
+    calls.push([cmd, payload]);
+    if (cmd === 'get_track_repost') throw new Error('OAuth required');
+    return cmd === 'toggle_like' ? false : undefined;
+  });
+
+  assert.equal(await api.toggleLike(testTrack, false), false);
+  await api.setTrackRepost(71, true);
+  await api.setTrackRepost(71, false);
+  await api.toggleFollowArtist(99, false);
+  await assert.rejects(api.getTrackRepost(71), /OAuth required/);
+  assert.deepEqual(calls, [
+    ['toggle_like', { track: testTrack, liked: false }],
+    ['set_track_repost', { track_id: 71, reposted: true }],
+    ['set_track_repost', { track_id: 71, reposted: false }],
+    ['toggle_follow_artist', { user_id: 99, following: false }],
+    ['get_track_repost', { track_id: 71 }],
+  ]);
+});
+
+test('page metadata IPC preserves missing stream details and distinguishes an empty artist catalogue', async t => {
+  const calls: Array<[string, unknown]> = [];
+  const profile = {
+    profile: { id: 99, username: 'Fixture artist', city: null, avatar_url: null, track_count: 0, followers_count: null },
+    tracks: [], playlists: [], following: null,
+  };
+  const api = await bridge(t, (cmd, payload) => {
+    calls.push([cmd, payload]);
+    if (cmd === 'get_artist_summary') return { profile: profile.profile, following: profile.following };
+    if (cmd === 'get_artist_profile') return profile;
+    if (cmd === 'get_track_stream_info') return { cached: false, format: null, bitrate_kbps: null };
+    if (cmd === 'get_related_tracks') return [testTrack];
+    if (cmd === 'search_collections') return [];
+    throw Error('Unexpected command ' + cmd);
+  });
+  assert.deepEqual(await api.getArtistSummary(99), { profile: profile.profile, following: null });
+  assert.deepEqual(await api.getArtistProfile(99), profile);
+  assert.deepEqual(await api.getTrackStreamInfo(71), { cached: false, format: null, bitrate_kbps: null });
+  assert.deepEqual(await api.getRelatedTracks(71), [testTrack]);
+  assert.deepEqual(await api.searchCollections('fixture'), []);
+  assert.deepEqual(calls, [
+    ['get_artist_summary', { user_id: 99 }], ['get_artist_profile', { user_id: 99 }],
+    ['get_track_stream_info', { track_id: 71 }],
+    ['get_related_tracks', { track_id: 71 }], ['search_collections', { query: 'fixture' }],
+  ]);
+});
+
+test('EQ IPC forwards signed preamp, preset identities and bypass state without rewriting gains', async t => {
+  const calls: Array<[string, unknown]> = [];
+  const eq = {
+    enabled: false, gains: [0, 12, 0, 0, 0, 0, 0, 0, 0, 0], preamp_db: -4.5, preset: null,
+    custom_eq_presets: [{ name: 'Низ +', preamp_db: -4.5, gains: [0, 12, 0, 0, 0, 0, 0, 0, 0, 0] }],
+  };
+  const api = await bridge(t, (cmd, payload) => {
+    calls.push([cmd, payload]);
+    return cmd === 'get_eq_settings' ? eq : undefined;
+  });
+  await api.eqSetEnabled(false);
+  await api.eqSetBand(1, 12);
+  await api.eqSetPreamp(-4.5);
+  await api.saveEqPreset('Низ +');
+  await api.applyCustomEqPreset('Низ +');
+  assert.deepEqual(await api.getEqSettings(), eq);
+  await api.deleteEqPreset('Низ +');
+  assert.deepEqual(calls, [
+    ['eq_set_enabled', { on: false }], ['eq_set_band', { index: 1, gain: 12 }],
+    ['eq_set_preamp', { preamp_db: -4.5 }], ['save_eq_preset', { name: 'Низ +' }],
+    ['apply_custom_eq_preset', { name: 'Низ +' }], ['get_eq_settings', {}],
+    ['delete_eq_preset', { name: 'Низ +' }],
+  ]);
 });

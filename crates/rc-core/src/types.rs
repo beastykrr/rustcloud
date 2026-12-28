@@ -32,6 +32,7 @@ pub struct User {
     pub id: UserId,
     pub username: String,
     pub full_name: Option<String>,
+    pub city: Option<String>,
     pub avatar_url: Option<String>,
     pub permalink_url: Option<String>,
     pub followers_count: Option<u64>,
@@ -62,6 +63,11 @@ pub struct Track {
     pub access: TrackAccess,
     pub waveform_url: Option<String>,
     pub comment_count: Option<u64>,
+    pub reposts_count: Option<u64>,
+    pub artist_avatar: Option<String>,
+    pub artist_city: Option<String>,
+    pub artist_followers: Option<u64>,
+    pub artist_tracks_count: Option<u64>,
     pub label_name: Option<String>,
     pub explicit: bool,
 }
@@ -85,6 +91,7 @@ pub struct Playlist {
     pub duration_ms: u64,
     pub permalink_url: String,
     pub is_album: bool,
+    pub created_at: Option<String>,
     /// Set by the library merge: `"own"`, `"liked"` or `"album"`.
     #[serde(default)]
     pub source: Option<String>,

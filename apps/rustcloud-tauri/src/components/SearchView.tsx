@@ -1,12 +1,15 @@
+import { DetailLink } from '../detailNavigation';
 import { memo, useMemo } from 'react';
 import type { MouseEvent } from 'react';
-import type { HistoryEntry, PlayContext, Track } from '../types';
+import type { HistoryEntry, PlayContext, Playlist, Track } from '../types';
 import { clamp, formatCount, formatDuration } from '../format';
 import { Artwork } from './Artwork';
 import { CommentIcon, MusicNoteIcon, NextIcon, PauseIcon, PlayCountIcon, PlayIcon, PlusIcon } from './Icons';
 
 interface SearchViewProps {
   searchedQuery: string;
+  collections: Playlist[];
+  onCollection: (playlist: Playlist) => void;
   results: Track[];
   searching: boolean;
   error: string | null;
@@ -119,8 +122,8 @@ export const TrackRow = memo(function TrackRow({
       <div className="track-body">
         <div className="track-head">
           <div className="track-titles">
-            <div className="track-artist">{track.artist || 'Неизвестный исполнитель'}</div>
-            <div className="track-title">{track.title}</div>
+            <DetailLink className="track-artist" track={track} artist/>
+            <DetailLink className="track-title" track={track}/>
           </div>
           <div className="track-meta">
             {track.genre && <span className="genre-tag">{track.genre}</span>}
@@ -198,23 +201,22 @@ export const TrackRow = memo(function TrackRow({
 function RecentCard({ entry, onPlay }: { entry: HistoryEntry; onPlay: () => void }) {
   const { track } = entry;
   return (
-    <button
-      type="button"
-      className="recent-card"
-      title={`Слушать: ${track.artist} — ${track.title}`}
-      onClick={onPlay}
-    >
-      <Artwork url={track.artwork_url} className="recent-art" iconSize={18} />
+    <article className="recent-card">
+      <button type="button" className="collection-result-art" title={'Слушать: ' + track.title} onClick={onPlay}>
+        <Artwork url={track.artwork_url} className="recent-art" iconSize={18} />
+      </button>
       <div className="recent-text">
-        <div className="recent-title">{track.title}</div>
-        <div className="recent-artist">{track.artist || 'Неизвестный исполнитель'}</div>
+        <DetailLink className="recent-title" track={track}/>
+        <DetailLink className="recent-artist" track={track} artist/>
       </div>
-    </button>
+    </article>
   );
 }
 
 export function SearchView({
   searchedQuery,
+  collections,
+  onCollection,
   results,
   searching,
   error,
@@ -299,7 +301,7 @@ export function SearchView({
         </div>
       )}
 
-      {!searching && !error && results.length === 0 && searchedQuery && (
+      {!searching && !error && results.length === 0 && collections.length === 0 && searchedQuery && (
         <div className="message-box">
           <span className="strong">Ничего не найдено по запросу «{searchedQuery}»</span>
           <span>Попробуйте изменить запрос или выбрать один из быстрых жанров ниже.</span>
@@ -313,6 +315,15 @@ export function SearchView({
         </div>
       )}
 
+      {collections.length > 0 && <section aria-label="Альбомы и плейлисты" className="search-collections">
+        <h3>Альбомы и плейлисты</h3>
+        <div className="search-collection-grid">{collections.map(item =>
+          <button type="button" className="search-collection" key={item.id} onClick={() => onCollection(item)}>
+            <Artwork url={item.artwork_url} className="recent-art" size="small" iconSize={18}/>
+            <span><strong>{item.title}</strong><small>{item.is_album ? 'Альбом' : 'Плейлист'} · {item.artist}</small></span>
+          </button>
+        )}</div>
+      </section>}
       {results.length > 0 && (
         <div className="track-list">
           {results.map((track, index) => {

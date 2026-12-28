@@ -1,6 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
   AccountStatus,
+  ArtistProfile,
+  ArtistSummary,
+  EqSettings,
+  TrackStreamInfo,
   AudioDeviceInfo,
   CacheStats,
   PlaybackPreferences,
@@ -47,6 +51,11 @@ export const api = {
   eqSetBand: (index: number, gain: number) => invoke<void>('eq_set_band', { index, gain }),
   eqApplyPreset: (key: string) => invoke<void>('eq_apply_preset', { key }),
   eqReset: () => invoke<void>('eq_reset'),
+  eqSetPreamp: (preampDb: number) => invoke<void>('eq_set_preamp', { preamp_db: preampDb }),
+  getEqSettings: () => invoke<EqSettings>('get_eq_settings'),
+  saveEqPreset: (name: string) => invoke<void>('save_eq_preset', { name }),
+  deleteEqPreset: (name: string) => invoke<void>('delete_eq_preset', { name }),
+  applyCustomEqPreset: (name: string) => invoke<void>('apply_custom_eq_preset', { name }),
 
   getSnapshot: () => invoke<Snapshot>('get_snapshot'),
   getSpectrum: () => invoke<number[]>('get_spectrum'),
@@ -88,6 +97,17 @@ export const api = {
   getPlayHistory: () => invoke<Track[]>('get_play_history'),
   setTrackLike: (userId: number, trackId: number, liked: boolean) =>
     invoke<void>('set_track_like', { user_id: userId, track_id: trackId, liked }),
+  toggleLike: (track: Track, liked: boolean) => invoke<boolean>('toggle_like', { track, liked }),
+  getRelatedTracks: (trackId: number) => invoke<Track[]>('get_related_tracks', { track_id: trackId }),
+  searchCollections: (query: string) => invoke<Playlist[]>('search_collections', { query }),
+  setTrackRepost: (trackId: number, reposted: boolean) =>
+    invoke<void>('set_track_repost', { track_id: trackId, reposted }),
+  getTrackRepost: (trackId: number) => invoke<boolean>('get_track_repost', { track_id: trackId }),
+  getArtistSummary: (userId: number) => invoke<ArtistSummary>('get_artist_summary', { user_id: userId }),
+  getArtistProfile: (userId: number) => invoke<ArtistProfile>('get_artist_profile', { user_id: userId }),
+  toggleFollowArtist: (userId: number, following: boolean) =>
+    invoke<void>('toggle_follow_artist', { user_id: userId, following }),
+  getTrackStreamInfo: (trackId: number) => invoke<TrackStreamInfo>('get_track_stream_info', { track_id: trackId }),
   getAccountStatus: () => invoke<AccountStatus>('get_account_status'),
   loginOauth: (token: string) => invoke<AccountStatus>('login_oauth', { token }),
   logoutOauth: () => invoke<AccountStatus>('logout_oauth'),

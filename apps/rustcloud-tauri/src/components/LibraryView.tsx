@@ -35,7 +35,7 @@ interface LibraryViewProps {
   onOpenPlaylist: (id: number) => void;
   onConnectProfile: () => void;
   onClearHistory: () => void;
-  onSearch: (query: string) => void;
+  onArtist: (id: number) => void;
   onPlayAll: (tracks: Track[]) => void;
   onShuffle: (tracks: Track[]) => void;
   onRefreshLibrary: () => void;
@@ -168,7 +168,7 @@ export function LibraryView({
   onOpenPlaylist,
   onConnectProfile,
   onClearHistory,
-  onSearch,
+  onArtist,
   onPlayAll,
   onShuffle,
   onRefreshLibrary,
@@ -494,9 +494,7 @@ export function LibraryView({
                           <span className="playlist-source-badge">Альбом</span>
                         )}
                       </button>
-                      <div className="cover-title" title={playlist.title}>
-                        {playlist.title}
-                      </div>
+                      <button type="button" className="detail-link cover-title" title={playlist.title} onClick={() => onOpenPlaylist(playlist.id)}>{playlist.title}</button>
                       <div className="cover-artist" title={playlist.artist}>
                         {playlist.artist || 'SoundCloud'}
                       </div>
@@ -560,8 +558,8 @@ export function LibraryView({
                     key={artist.id}
                     type="button"
                     className="artist-card"
-                    title={`Найти треки ${artist.username}`}
-                    onClick={() => onSearch(artist.username)}
+                    title={`Открыть страницу ${artist.username}`}
+                    onClick={() => onArtist(artist.id)}
                   >
                     <Artwork url={artist.avatar_url} className="artist-avatar" iconSize={26} size="large" />
                     <span className="artist-name">{artist.username}</span>

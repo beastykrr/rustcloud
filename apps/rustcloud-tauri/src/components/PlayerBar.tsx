@@ -1,3 +1,4 @@
+import { DetailLink } from '../detailNavigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import { api } from '../api';
@@ -25,6 +26,7 @@ interface PlayerBarProps {
   currentTrack: Track | null;
   playing: boolean;
   showVisualizer: boolean;
+  suspendMiniSpectrum?: boolean;
   onToggleVisualizer: () => void;
   eqOpen: boolean;
   queueOpen: boolean;
@@ -51,6 +53,7 @@ export function PlayerBar({
   currentTrack,
   playing,
   showVisualizer: showFft,
+  suspendMiniSpectrum = false,
   onToggleVisualizer,
   eqOpen,
   queueOpen,
@@ -216,7 +219,7 @@ export function PlayerBar({
   }, []);
 
   useEffect(() => {
-    if (!showFft) return;
+    if (!showFft || suspendMiniSpectrum) return;
     if (!playing) {
       levelsRef.current = ZERO_LEVELS;
       drawBars(null, false);
@@ -272,11 +275,11 @@ export function PlayerBar({
       stop();
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [playing, showFft, drawBars]);
+  }, [playing, showFft, suspendMiniSpectrum, drawBars]);
 
   useEffect(() => {
-    if (showFft) drawBars(levelsRef.current, playingRef.current);
-  }, [showFft, drawBars]);
+    if (showFft && !suspendMiniSpectrum) drawBars(levelsRef.current, playingRef.current);
+  }, [showFft, suspendMiniSpectrum, drawBars]);
 
   const repeatTitle = repeat === 'off' ? 'Повтор: выкл' : repeat === 'all' ? 'Повтор очереди' : 'Повтор трека';
 
@@ -350,7 +353,7 @@ export function PlayerBar({
         >
           <BarsIcon size={14} />
         </button>
-        {showFft && (
+        {showFft && !suspendMiniSpectrum && (
           <div className="fft-mini" aria-hidden>
             <canvas ref={canvasRef} className="fft-canvas" />
           </div>
@@ -417,15 +420,14 @@ export function PlayerBar({
                 </div>
               </div>
             )}
-            <div className="np-text">
-              <div className="np-title" title={currentTrack?.title ?? undefined}>
-                {currentTrack?.title ?? 'Ничего не играет'}
-              </div>
-              <div className="np-artist" title={currentTrack?.artist ?? undefined}>
-                {currentTrack?.artist ?? 'Выберите трек из библиотеки'}
-              </div>
-            </div>
           </button>
+          <div className="np-text">
+            {currentTrack ? <>
+              <DetailLink className="np-title" track={currentTrack}/>
+              <DetailLink className="np-artist" track={currentTrack} artist/>
+            </> : <><div className="np-title">Ничего не играет</div>
+              <div className="np-artist">Выберите трек из библиотеки</div></>}
+          </div>
         </div>
 
         <div className="player-shortcuts">

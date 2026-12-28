@@ -22,6 +22,11 @@ export interface Track {
   label_name: string | null;
   explicit: boolean;
   comment_count?: number | null;
+  artist_avatar?: string | null;
+  artist_city?: string | null;
+  artist_followers?: number | null;
+  artist_tracks_count?: number | null;
+  reposts_count?: number | null;
 }
 
 export interface Playlist {
@@ -33,6 +38,7 @@ export interface Playlist {
   duration_ms: number;
   permalink_url: string;
   is_album: boolean;
+  created_at?: string | null;
   tracks: Track[];
   source?: 'own' | 'liked' | 'album' | string | null;
 }
@@ -70,6 +76,23 @@ export interface ProfileInfo {
   avatar_url: string | null;
   followers_count: number | null;
   track_count: number | null;
+  city?: string | null;
+}
+
+export interface ArtistSummary {
+  profile: ProfileInfo;
+  following: boolean | null;
+}
+
+export interface ArtistProfile extends ArtistSummary {
+  tracks: Track[];
+  playlists: Playlist[];
+}
+
+export interface TrackStreamInfo {
+  cached: boolean;
+  format: string | null;
+  bitrate_kbps: number | null;
 }
 
 export interface ProfileLibrary {
@@ -94,11 +117,26 @@ export interface ThemeSettings {
   seedColor: string;
   tintStrength: number;
   customCssName: string;
+  /** Omitted by older settings files. Defaults: flat surfaces and animations on. */
+  surfaceStyle?: 'flat' | 'glass';
+  animations_enabled?: boolean;
 }
 
 export interface EqState {
   enabled: boolean;
   gains: number[];
+}
+
+export interface CustomEqPreset {
+  name: string;
+  gains: number[];
+  preamp_db: number;
+}
+
+export interface EqSettings extends EqState {
+  preamp_db: number;
+  preset: string | null;
+  custom_eq_presets: CustomEqPreset[];
 }
 
 export interface PlaybackPreferences {
@@ -129,7 +167,8 @@ export interface AppState extends Partial<PlaybackPreferences> {
   local_likes: Track[];
   theme: ThemeSettings;
   volume: number;
-  eq: EqState;
+  eq: EqState & { preamp_db?: number; preset?: string | null };
+  custom_eq_presets?: CustomEqPreset[];
   oauth_token?: string | null;
 }
 
@@ -226,7 +265,7 @@ export interface HomeData {
 /** Play a list of tracks starting at `index` via backend `play_context`. */
 export type PlayContext = (tracks: Track[], index: number) => void;
 
-export type NavTab = 'home' | 'feed' | 'library' | 'themes';
+export type NavTab = 'home' | 'feed' | 'library' | 'equalizer' | 'settings';
 
 export type LibrarySub = 'overview' | 'likes' | 'playlists' | 'following' | 'history';
 
@@ -234,10 +273,12 @@ export type AppView =
   | { name: 'home' }
   | { name: 'feed' }
   | { name: 'library' }
-  | { name: 'themes' }
+  | { name: 'equalizer' }
+  | { name: 'track'; track: Track }
+  | { name: 'artist'; id: number }
   | { name: 'settings' }
   | { name: 'search'; query: string }
-  | { name: 'playlist'; id: number };
+  | { name: 'playlist'; id: number; playlist?: Playlist };
 
 export interface ToastItem {
   id: number;

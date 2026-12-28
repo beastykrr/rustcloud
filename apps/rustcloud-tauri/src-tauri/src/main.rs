@@ -98,6 +98,7 @@ struct AppState {
     queue_tracks: Mutex<Vec<Track>>,
     settings: Mutex<AppStateDto>,
     color_cache: Mutex<library::ColorCache>,
+    like_changes: Mutex<library::LikeChanges>,
     discover: Mutex<Option<Vec<Track>>>,
     home: Mutex<Option<library::HomeDataDto>>,
     home_epoch: AtomicU64,
@@ -727,52 +728,112 @@ fn get_queue(
     })
 }
 
+#[derive(serde::Serialize)]
+struct EqSettingsDto {
+    #[serde(flatten)]
+    eq: state::EqState,
+    custom_eq_presets: Vec<state::CustomEqPreset>,
+}
+
+#[tauri::command]
+fn get_eq_settings(state: State<'_, AppState>) -> EqSettingsDto {
+    let s = state.settings.lock();
+    EqSettingsDto { eq: s.eq.clone(), custom_eq_presets: s.custom_eq_presets.clone() }
+}
+
 #[tauri::command]
 fn eq_set_enabled(state: State<'_, AppState>, on: bool) -> Result<(), String> {
-    state.player.lock().handle().set_eq_enabled(on);
-    state.settings.lock().eq.enabled = on;
-    Ok(())
+    let handle = state.player.lock().handle().clone();
+    let mut s = state.settings.lock();
+    s.eq.enabled = on;
+    handle.set_eq_enabled(on);
+    save_settings(&state.paths, &s)
 }
 
 #[tauri::command]
 fn eq_set_band(state: State<'_, AppState>, index: usize, gain: f32) -> Result<(), String> {
-    if index >= 10 {
-        return Err("Неверный индекс полосы эквалайзера".into());
-    }
-    let clamped = gain.clamp(-24.0, 24.0);
-    state.player.lock().handle().set_eq_band(index, clamped);
-    state.settings.lock().eq.gains[index] = clamped;
+    if index >= 10 || !gain.is_finite() { return Err("Некорректная полоса эквалайзера".into()); }
+    let gain = gain.clamp(-24.0, 24.0);
+    let handle = state.player.lock().handle().clone();
+    let mut s = state.settings.lock();
+    s.eq.gains[index] = gain;
+    s.eq.preset = "custom".into();
+    handle.set_eq_band(index, gain);
+    // The existing UI checkpoint flushes live slider edits rather than fsync on every frame.
     Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn eq_set_preamp(state: State<'_, AppState>, preamp_db: f32) -> Result<(), String> {
+    if !preamp_db.is_finite() { return Err("Некорректное усиление".into()); }
+    let gain = preamp_db.clamp(-12.0, 12.0);
+    let handle = state.player.lock().handle().clone();
+    let mut s = state.settings.lock();
+    s.eq.preamp_db = gain;
+    s.eq.preset = "custom".into();
+    handle.send(Command::SetEqPreamp(gain));
+    save_settings(&state.paths, &s)
 }
 
 #[tauri::command]
 fn eq_apply_preset(state: State<'_, AppState>, key: String) -> Result<(), String> {
     let normalized = key.trim().to_ascii_lowercase().replace('-', "_");
-    let found = rc_core::EQ_PRESETS
-        .iter()
-        .find(|(_, preset_key, _)| *preset_key == normalized)
-        .map(|(_, preset_key, gains)| (*preset_key, *gains));
-    let Some((preset_key, gains)) = found else {
-        return Err(format!("Неизвестный пресет эквалайзера: {key}"));
-    };
-    state
-        .player
-        .lock()
-        .handle()
-        .set_eq_preset(preset_key.to_string());
-    state.settings.lock().eq.gains = gains;
-    Ok(())
+    let (_, preset_key, gains) = rc_core::EQ_PRESETS.iter().find(|(_, k, _)| *k == normalized)
+        .ok_or_else(|| format!("Неизвестный пресет эквалайзера: {key}"))?;
+    let handle = state.player.lock().handle().clone();
+    let mut s = state.settings.lock();
+    s.eq.gains = *gains;
+    s.eq.preset = (*preset_key).into();
+    s.eq.preamp_db = 0.0;
+    handle.set_eq_preset(*preset_key);
+    handle.send(Command::SetEqPreamp(0.0));
+    save_settings(&state.paths, &s)
 }
 
 #[tauri::command]
 fn eq_reset(state: State<'_, AppState>) -> Result<(), String> {
-    state
-        .player
-        .lock()
-        .handle()
-        .send(Command::SetEqGains([0.0; 10]));
-    state.settings.lock().eq.gains = [0.0; 10];
-    Ok(())
+    let handle = state.player.lock().handle().clone();
+    let mut s = state.settings.lock();
+    s.eq.gains = [0.0; 10];
+    s.eq.preamp_db = 0.0;
+    s.eq.preset = "flat".into();
+    handle.send(Command::SetEqGains(s.eq.gains));
+    handle.send(Command::SetEqPreamp(0.0));
+    save_settings(&state.paths, &s)
+}
+
+#[tauri::command]
+fn save_eq_preset(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    let name = state::preset_name(&name)?.to_string();
+    let mut s = state.settings.lock();
+    let item = state::CustomEqPreset { name: name.clone(), gains: s.eq.gains, preamp_db: s.eq.preamp_db };
+    if let Some(existing) = s.custom_eq_presets.iter_mut().find(|p| p.name == name) { *existing = item; }
+    else if s.custom_eq_presets.len() < 64 { s.custom_eq_presets.push(item); }
+    else { return Err("Можно сохранить не более 64 пресетов".into()); }
+    s.eq.preset = name;
+    save_settings(&state.paths, &s)
+}
+
+#[tauri::command]
+fn apply_custom_eq_preset(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    let handle = state.player.lock().handle().clone();
+    let mut s = state.settings.lock();
+    let p = s.custom_eq_presets.iter().find(|p| p.name == name).cloned()
+        .ok_or_else(|| "Пресет не найден".to_string())?;
+    s.eq.gains = p.gains;
+    s.eq.preamp_db = p.preamp_db;
+    s.eq.preset = p.name;
+    handle.send(Command::SetEqGains(p.gains));
+    handle.send(Command::SetEqPreamp(p.preamp_db));
+    save_settings(&state.paths, &s)
+}
+
+#[tauri::command]
+fn delete_eq_preset(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    let mut s = state.settings.lock();
+    s.custom_eq_presets.retain(|p| p.name != name);
+    if s.eq.preset == name { s.eq.preset = "custom".into(); }
+    save_settings(&state.paths, &s)
 }
 
 #[tauri::command]
@@ -790,7 +851,8 @@ fn get_spectrum(state: State<'_, AppState>) -> Result<Vec<f32>, String> {
 /// Light FFT bar query for the visualiser loop (called ~24 FPS while playing and visible).
 #[tauri::command]
 fn get_fft_bars(state: State<'_, AppState>) -> Result<Vec<f32>, String> {
-    if !state.settings.lock().show_visualizer { return Ok(Vec::new()); }
+    // Both renderers already suppress requests when hidden or paused. The compact
+    // player's visibility preference does not disable an explicit Equalizer query.
     let audio = { state.player.lock().audio() };
     Ok(capture_spectrum(&audio, &state.spectrum))
 }
@@ -962,6 +1024,7 @@ fn main() {
     };
     {
         let handle = player.handle();
+        handle.send(Command::SetEqPreamp(settings.eq.preamp_db));
         handle.set_eq_enabled(settings.eq.enabled);
         handle.send(Command::SetEqGains(settings.eq.gains));
         handle.send(Command::SetAutoSkipUnavailable(settings.auto_skip_unavailable));
@@ -981,6 +1044,7 @@ fn main() {
         queue_tracks: Mutex::new(Vec::new()),
         settings: Mutex::new(settings),
         color_cache: Mutex::new(library::ColorCache::default()),
+        like_changes: Mutex::new(library::LikeChanges::default()),
         discover: Mutex::new(None),
         home: Mutex::new(None),
         home_epoch: AtomicU64::new(0),
@@ -1016,6 +1080,11 @@ fn main() {
             queue_remove,
             queue_jump,
             queue_clear,
+            get_eq_settings,
+            eq_set_preamp,
+            save_eq_preset,
+            delete_eq_preset,
+            apply_custom_eq_preset,
             eq_set_enabled,
             eq_set_band,
             eq_apply_preset,
@@ -1039,6 +1108,15 @@ fn main() {
             library::get_feed,
             library::get_play_history,
             library::set_track_like,
+            library::toggle_like,
+            library::set_track_repost,
+            library::get_track_repost,
+            library::get_artist_profile,
+            library::get_artist_summary,
+            library::toggle_follow_artist,
+            library::get_related_tracks,
+            library::search_collections,
+            library::get_track_stream_info,
             library::get_account_status,
             library::login_oauth,
             library::logout_oauth,
@@ -1066,4 +1144,27 @@ fn main() {
         .build(context)
         .expect("error while building RustCloud")
         .run(tray_lifecycle::run_event);
+}
+
+#[cfg(test)]
+mod spectrum_demand_tests {
+    use super::*;
+    #[test]
+    fn explicit_fft_demand_reads_real_pcm_from_headless_output() {
+        let audio = Arc::new(SharedAudio::new(4096, 8192));
+        let rate = 48_000;
+        audio.set_sample_rate(rate);
+        audio.params.set_playing(true);
+        let spec = Mutex::new(SpectrumState { analyzer: SpectrumAnalyzer::new(FFT_SIZE, VIS_BANDS, rate), buf: Vec::new() });
+        let mut render = rc_audio::output::output_renderer::<f32>(audio.clone(), 2, rate);
+        let epoch = audio.ring.epoch();
+        for i in 0..4096 {
+            let a = (std::f32::consts::TAU * 1000.0 * i as f32 / rate as f32).sin() * 0.5;
+            assert!(audio.ring.push(a, a, epoch));
+        }
+        render(&mut vec![0.0; 8192]);
+        let bars = capture_spectrum(&audio, &spec);
+        assert_eq!(bars.len(), VIS_BANDS);
+        assert!(bars.iter().copied().fold(0.0_f32, f32::max) > 0.01);
+    }
 }

@@ -1,3 +1,4 @@
+import { DetailLink } from '../detailNavigation';
 import type { Track } from '../types';
 import { formatCount } from '../format';
 import { Artwork } from './Artwork';
@@ -93,12 +94,8 @@ export function CoverCard({
           </button>
         )}
       </div>
-      <div className="cover-title" title={track.title}>
-        {track.title}
-      </div>
-      <div className="cover-artist" title={track.artist || 'Неизвестный исполнитель'}>
-        {track.artist || 'Неизвестный исполнитель'}
-      </div>
+      <DetailLink className="cover-title" track={track}/>
+      <DetailLink className="cover-artist" track={track} artist/>
     </article>
   );
 }

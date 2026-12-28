@@ -9,6 +9,7 @@ import {
 import { CheckIcon, FolderIcon, RefreshIcon } from './Icons';
 
 interface ThemesViewProps {
+  hardwareAcceleration?: boolean;
   theme: ThemeSettings;
   extractedColor: string | null;
   onThemeChange: (patch: Partial<ThemeSettings>) => void;
@@ -30,6 +31,7 @@ const BASE_MODES: { key: BaseMode; label: string }[] = [
 ];
 
 export function ThemesView({
+  hardwareAcceleration = true,
   theme,
   extractedColor,
   onThemeChange,
@@ -47,13 +49,28 @@ export function ThemesView({
   const extractedLabel = extractedColor ? extractedColor.toUpperCase() : null;
 
   return (
-    <div className="view themes-view">
-      <h1 className="view-title">Темы и оформление</h1>
+    <div className="themes-view">
+      <h2 className="view-title">Оформление и темы</h2>
       <p className="view-sub">
         Material You подстраивает палитру под обложку играющего трека, а пользовательский CSS позволяет переопределить
         любые переменные.
       </p>
 
+      <section className="theme-block rc-surface-options" aria-label="Поверхности и движение">
+        <div className="theme-field-label">Стиль поверхности</div>
+        <div className="mode-segment" role="group" aria-label="Стиль поверхности">
+          {([['flat', 'Обычный'], ['glass', 'Жидкое стекло']] as const).map(([style, label]) => (
+            <button key={style} type="button" className={`mode-btn${(theme.surfaceStyle ?? 'flat') === style ? ' active' : ''}`}
+              aria-pressed={(theme.surfaceStyle ?? 'flat') === style} onClick={() => onThemeChange({ surfaceStyle: style })}>{label}</button>
+          ))}
+        </div>
+        {theme.surfaceStyle === 'glass' && !hardwareAcceleration && <p className="rc-hint">Для максимально плавного размытия включите аппаратное ускорение GPU в разделе «Общие и окно» (потребуется примерно 140 МБ дополнительной ОЗУ).</p>}
+        <label className="rc-setting-row rc-toggle">
+          <span><strong>Плавные анимации интерфейса</strong><span>При уменьшении движения в системе анимации отключаются.</span></span>
+          <input type="checkbox" role="switch" checked={theme.animations_enabled !== false}
+            onChange={e => onThemeChange({ animations_enabled: e.currentTarget.checked })} />
+        </label>
+      </section>
       <section className="theme-block" aria-label="Material You — динамические цвета">
         <div className="theme-block-head">
           <div className="block-title">Material You · Динамические цвета</div>

@@ -1,3 +1,4 @@
+import { DetailLink } from '../detailNavigation';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import { api } from '../api';
@@ -219,8 +220,8 @@ export function QueueDrawer({
                   <span className="queue-index">{current ? <PlayingBars active={playing} /> : index + 1}</span>
                   <Artwork url={track.artwork_url} className="queue-art" iconSize={16} />
                   <div className="queue-text">
-                    <div className="queue-title">{track.title}</div>
-                    <div className="queue-artist">{track.artist || 'Неизвестный исполнитель'}</div>
+                    <DetailLink className="queue-title" track={track}/>
+                    <DetailLink className="queue-artist" track={track} artist/>
                   </div>
                   <button
                     type="button"

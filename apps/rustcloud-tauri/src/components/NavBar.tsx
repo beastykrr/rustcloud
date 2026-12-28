@@ -24,7 +24,8 @@ const TABS: { key: NavTab; label: string }[] = [
   { key: 'home', label: 'Home' },
   { key: 'feed', label: 'Feed' },
   { key: 'library', label: 'Library' },
-  { key: 'themes', label: 'Themes' },
+  { key: 'equalizer', label: 'Equalizer' },
+  { key: 'settings', label: 'Settings' },
 ];
 
 export function NavBar({
@@ -65,6 +66,7 @@ export function NavBar({
               key={tab.key}
               type="button"
               className={`sc-nav-tab${activeTab === tab.key ? ' active' : ''}`}
+              aria-current={activeTab === tab.key ? 'page' : undefined}
               onClick={() => onTab(tab.key)}
             >
               {tab.label}

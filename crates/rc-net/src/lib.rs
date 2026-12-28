@@ -311,6 +311,7 @@ pub fn parse_user(v: &Value) -> User {
     User {
         id: UserId(v["id"].as_u64().unwrap_or(0)),
         username: v["username"].as_str().unwrap_or("Unknown artist").to_string(),
+        city: v["city"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
         full_name: v["full_name"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
         avatar_url: v["avatar_url"].as_str().map(str::to_string),
         permalink_url: v["permalink_url"].as_str().map(str::to_string),
@@ -345,6 +346,11 @@ pub fn parse_track(v: &Value) -> Track {
         access: classify_access(v),
         waveform_url: v["waveform_url"].as_str().map(str::to_string),
         comment_count: v["comment_count"].as_u64(),
+        reposts_count: v["reposts_count"].as_u64(),
+        artist_avatar: user["avatar_url"].as_str().map(str::to_owned),
+        artist_city: user["city"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
+        artist_followers: user["followers_count"].as_u64(),
+        artist_tracks_count: user["track_count"].as_u64(),
         label_name: v["label_name"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
         explicit,
     }
@@ -404,6 +410,7 @@ pub fn parse_playlist(v: &Value) -> Playlist {
         track_count: v["track_count"].as_u64().unwrap_or(tracks.len() as u64) as u32,
         duration_ms: duration,
         permalink_url: v["permalink_url"].as_str().unwrap_or("").to_string(),
+        created_at: v["release_date"].as_str().or_else(|| v["created_at"].as_str()).map(str::to_owned),
         is_album: v["is_album"].as_bool().unwrap_or(false),
         source: None,
         tracks,
@@ -700,6 +707,23 @@ pub struct SoundCloudClient {
     oauth_rejected: AtomicBool,
     cache_path: Option<PathBuf>,
     last_discovery_failed: AtomicBool,
+}
+
+#[derive(Copy, Clone)]
+enum SocialTarget {
+    Like(UserId, TrackId),
+    Repost(TrackId),
+    Follow(UserId),
+}
+
+impl SocialTarget {
+    fn path(self) -> String {
+        match self {
+            Self::Like(u, t) => format!("/users/{}/track_likes/{}", u.0, t.0),
+            Self::Repost(t) => format!("/me/track_reposts/{}", t.0),
+            Self::Follow(u) => format!("/me/followings/{}", u.0),
+        }
+    }
 }
 
 impl SoundCloudClient {
@@ -1046,7 +1070,8 @@ impl SoundCloudClient {
 
     fn user_collection(&self, user_id: UserId, kind: &str, next: Option<&str>) -> Result<Page<Track>, NetError> {
         let url = match next {
-            Some(n) => n.to_string(),
+            Some(n) if n.starts_with("https://api-v2.soundcloud.com/") => n.to_string(),
+            Some(_) => return Err(NetError::Parse("invalid pagination origin".into())),
             None => format!("{API_BASE}/users/{}/{kind}?limit=50&linked_partitioning=1", user_id.0),
         };
         let v = self.get_json(&url, false)?;
@@ -1055,6 +1080,10 @@ impl SoundCloudClient {
 
     pub fn user_tracks(&self, user_id: UserId, next: Option<&str>) -> Result<Page<Track>, NetError> {
         self.user_collection(user_id, "tracks", next)
+    }
+
+    pub fn artist_all_tracks(&self, user_id: UserId) -> Result<Vec<Track>, NetError> {
+        collect_pages(|next| self.user_tracks(user_id, next), PAGE_DELAY, MAX_PAGES, MAX_ITEMS)
     }
 
     pub fn user_likes(&self, user_id: UserId, next: Option<&str>) -> Result<Page<Track>, NetError> {
@@ -1098,7 +1127,8 @@ impl SoundCloudClient {
 
     fn playlist_page(&self, path: &str, next: Option<&str>) -> Result<Page<Playlist>, NetError> {
         let url = match next {
-            Some(n) => n.to_string(),
+            Some(n) if n.starts_with("https://api-v2.soundcloud.com/") => n.to_string(),
+            Some(_) => return Err(NetError::Parse("invalid pagination origin".into())),
             None => format!("{API_BASE}{path}"),
         };
         let v = self.get_json(&url, false)?;
@@ -1304,14 +1334,67 @@ impl SoundCloudClient {
 
     /// Like (`PUT`) or unlike (`DELETE`) a track as the authenticated user.
     pub fn set_track_like(&self, user_id: UserId, track_id: TrackId, liked: bool) -> Result<(), NetError> {
-        let url = format!("{API_BASE}/users/{}/track_likes/{}", user_id.0, track_id.0);
-        self.send_auth_method(if liked { "PUT" } else { "DELETE" }, &url)
+        self.set_social_at(API_BASE, SocialTarget::Like(user_id, track_id), liked)
+    }
+
+    fn set_social_at(&self, base: &str, target: SocialTarget, on: bool) -> Result<(), NetError> {
+        self.send_auth_method(if on { "PUT" } else { "DELETE" }, &format!("{base}{}", target.path()))
+    }
+
+    pub fn set_track_repost(&self, track: TrackId, reposted: bool) -> Result<(), NetError> {
+        self.set_social_at(API_BASE, SocialTarget::Repost(track), reposted)
+    }
+
+    pub fn track_reposted(&self, track: TrackId) -> Result<bool, NetError> {
+        // Prefer the viewer-specific flag. Not all API-v2 track objects include it.
+        let detail = self.get_json(&format!("{API_BASE}/tracks/{}", track.0), true)?;
+        if let Some(flag) = detail["user_reposted"].as_bool().or_else(|| detail["user_repost"].as_bool()) {
+            return Ok(flag);
+        }
+        let mut url = format!("{API_BASE}/me/track_reposts?limit=200&linked_partitioning=1");
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..MAX_PAGES {
+            if !seen.insert(url.clone()) { break; }
+            let page = self.get_json(&url, true)?;
+            let rows = page["collection"].as_array().or_else(|| page.as_array()).ok_or_else(|| NetError::Parse("invalid repost list".into()))?;
+            if rows.iter().any(|r| r["track"]["id"].as_u64().or_else(|| r["track_id"].as_u64()).or_else(|| r["id"].as_u64()) == Some(track.0)) { return Ok(true); }
+            let Some(next) = page["next_href"].as_str() else { return Ok(false); };
+            if !next.starts_with("https://api-v2.soundcloud.com/") { return Err(NetError::Parse("invalid repost cursor".into())); }
+            url = next.to_owned();
+            std::thread::sleep(PAGE_DELAY);
+        }
+        Err(NetError::Api("repost list exceeded pagination limit".into()))
+    }
+
+    pub fn set_following(&self, artist: UserId, on: bool) -> Result<(), NetError> {
+        self.set_social_at(API_BASE, SocialTarget::Follow(artist), on)
+    }
+
+    pub fn is_following(&self, artist: UserId) -> Result<bool, NetError> {
+        match self.get_json(&format!("{API_BASE}/me/followings/{}", artist.0), true) {
+            Ok(_) => Ok(true),
+            Err(NetError::NotFound) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn related_tracks(&self, track: TrackId) -> Result<Vec<Track>, NetError> {
+        let v = self.get_json(&format!("{API_BASE}/tracks/{}/related?limit=5&linked_partitioning=1", track.0), false)?;
+        let mut tracks = if let Some(items) = v.as_array() {
+            items.iter().map(parse_track).collect()
+        } else {
+            parse_track_page(&v).items
+        };
+        tracks.retain(|t| t.id.0 != 0 && t.id != track);
+        tracks.truncate(5);
+        Ok(tracks)
     }
 
     /// One page (50) of track comments, threaded with replies, cursor = previous `next_href`.
     pub fn track_comments(&self, track_id: TrackId, cursor: Option<&str>) -> Result<CommentsPage, NetError> {
         let url = match cursor.map(str::trim).filter(|c| !c.is_empty()) {
-            Some(c) if c.starts_with("http://") || c.starts_with("https://") => c.to_string(),
+            Some(c) if c.starts_with("https://api-v2.soundcloud.com/") => c.to_string(),
+            Some(c) if c.contains("://") => return Err(NetError::Parse("invalid comment cursor".into())),
             Some(c) => format!(
                 "{API_BASE}/tracks/{}/comments?limit=50&threaded=1&filter_replies=0&linked_partitioning=1&cursor={}",
                 track_id.0,
@@ -1822,6 +1905,21 @@ mod tests {
     }
 
     #[test]
+    fn social_writes_require_oauth_and_metadata_populates_page_fields() {
+        let c = SoundCloudClient::new(None);
+        assert_eq!(c.set_track_repost(TrackId(1), true), Err(NetError::Auth));
+        assert_eq!(c.set_track_like(UserId(2), TrackId(1), false), Err(NetError::Auth));
+        assert_eq!(c.set_following(UserId(2), true), Err(NetError::Auth));
+        let t = parse_track(&serde_json::json!({
+            "id": 3, "user": {"id": 7, "avatar_url": "avatar", "city": "Kyiv",
+            "followers_count": 11, "track_count": 2}, "reposts_count": 5, "comment_count": 8
+        }));
+        assert_eq!((t.artist_followers, t.artist_tracks_count, t.reposts_count, t.comment_count), (Some(11), Some(2), Some(5), Some(8)));
+        assert_eq!((t.artist_avatar.as_deref(), t.artist_city.as_deref()), (Some("avatar"), Some("Kyiv")));
+        assert_eq!(parse_playlist(&serde_json::json!({"release_date":"2020-08-11"})).created_at.as_deref(), Some("2020-08-11"));
+    }
+
+    #[test]
     fn rejected_token_is_marked_and_reset_by_set_token() {
         let c = SoundCloudClient::new(None);
         c.set_token(Some("tok".into()));
@@ -1835,6 +1933,50 @@ mod tests {
         c.set_token(None);
         assert!(!c.has_token());
         assert_eq!(c.require_token(), Err(NetError::Auth));
+    }
+
+    #[test]
+    fn social_put_delete_send_authenticated_requests_to_exact_resources() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(CLIENT_ID_FILE), "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345").unwrap();
+        let c = SoundCloudClient::new(Some(dir.path()));
+        c.set_token(Some("fixture-only".into()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..6 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut parts = line.split_whitespace();
+                let method = parts.next().unwrap().to_string();
+                let path = parts.next().unwrap().split('?').next().unwrap().to_string();
+                let mut auth = false;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+                    if line.trim().eq_ignore_ascii_case("Authorization: OAuth fixture-only") { auth = true; }
+                }
+                seen.push((method, path, auth));
+                stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").unwrap();
+            }
+            seen
+        });
+        let targets = [(SocialTarget::Like(UserId(11), TrackId(7)), "/users/11/track_likes/7"),
+                       (SocialTarget::Repost(TrackId(7)), "/me/track_reposts/7"),
+                       (SocialTarget::Follow(UserId(11)), "/me/followings/11")];
+        let mut expected = Vec::new();
+        for (target, path) in targets {
+            for (on, method) in [(true, "PUT"), (false, "DELETE")] {
+                c.set_social_at(&base, target, on).unwrap();
+                expected.push((method.to_owned(), path.to_owned(), true));
+            }
+        }
+        assert_eq!(server.join().unwrap(), expected);
     }
 
     #[test]

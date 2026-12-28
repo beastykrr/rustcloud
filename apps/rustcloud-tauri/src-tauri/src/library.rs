@@ -26,6 +26,7 @@ pub struct ProfileDto {
     pub username: String,
     pub avatar_url: Option<String>,
     pub followers_count: Option<u64>,
+    pub city: Option<String>,
     pub track_count: Option<u64>,
 }
 
@@ -187,6 +188,7 @@ fn profile_dto(user: rc_core::User) -> ProfileDto {
         username: user.username,
         avatar_url: user.avatar_url.as_deref().map(rc_core::upgrade_avatar_url),
         followers_count: user.followers_count,
+        city: user.city,
         track_count: user.track_count,
     }
 }
@@ -386,6 +388,7 @@ async fn profile_library_inner(
             return Ok(cached);
         }
     }
+    let before = state.like_changes.lock().version;
     let client: Arc<SoundCloudClient> = state.client.clone();
     let fetched = tauri::async_runtime::spawn_blocking(move || fetch_profile_library(&client, user_id))
         .await
@@ -402,6 +405,9 @@ async fn profile_library_inner(
     if token_rejected {
         expire_oauth(&state, app);
     }
+    let changes = state.like_changes.lock();
+    let mut dto = dto;
+    changes.reconcile(before, user_id, &mut dto.likes);
     store_library_cache(&state, user_id, &dto);
     Ok(dto)
 }
@@ -617,6 +623,185 @@ pub async fn set_track_like(
     Ok(())
 }
 
+fn update_likes(list: &mut Vec<Track>, track: &Track, liked: bool) {
+    list.retain(|t| t.id != track.id);
+    if liked { list.insert(0, track.clone()); }
+}
+
+#[derive(Default)]
+pub struct LikeChanges {
+    version: u64,
+    changes: VecDeque<(u64, u64, Track, bool)>,
+}
+
+impl LikeChanges {
+    fn push(&mut self, uid: u64, track: &Track, liked: bool) {
+        self.version += 1;
+        self.changes.push_back((self.version, uid, track.clone(), liked));
+        if self.changes.len() > 256 { self.changes.pop_front(); }
+    }
+
+    fn reconcile(&self, before: u64, uid: u64, likes: &mut Vec<Track>) {
+        for (version, owner, track, liked) in &self.changes {
+            if *version > before && *owner == uid { update_likes(likes, track, *liked); }
+        }
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn toggle_like(state: State<'_, AppState>, app: tauri::AppHandle, mut track: Track, liked: bool) -> Result<bool, String> {
+    if track.id.0 == 0 { return Err("Некорректный трек".into()); }
+    let account = state.client.oauth_token();
+    let remote = if account.is_some() {
+        let c = state.client.clone();
+        let tid = track.id;
+        let owner = tauri::async_runtime::spawn_blocking(move || {
+            let owner = c.get_me()?.id;
+            c.set_track_like(owner, tid, liked)?;
+            Ok::<_, NetError>(owner.0)
+        }).await.map_err(|e| e.to_string())?.map_err(|e| oauth_net_error(&state, &app, "Не удалось изменить лайк", e))?;
+        Some(owner)
+    } else { None };
+    if state.client.oauth_token() != account { return Err("Аккаунт изменился; обновите библиотеку".into()); }
+    upgrade_track(&mut track);
+    {
+        let mut changes = state.like_changes.lock();
+        if let Some(id) = remote {
+            changes.push(id, &track, liked);
+            if let Some(mut cached) = load_library_cache(&state, id) {
+                update_likes(&mut cached.likes, &track, liked);
+                store_library_cache(&state, id, &cached);
+            }
+        }
+        let mut s = state.settings.lock();
+        update_likes(&mut s.local_likes, &track, liked);
+        s.local_likes.truncate(crate::state::LOCAL_LIKES_MAX);
+        crate::state::save_settings(&state.paths, &s)?;
+    }
+    state.invalidate_home();
+    Ok(liked)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_track_repost(state: State<'_, AppState>, app: tauri::AppHandle, track_id: u64, reposted: bool) -> Result<(), String> {
+    if !state.client.has_token() { return Err("Войдите по OAuth, чтобы делать репосты".into()); }
+    if track_id == 0 { return Err("Некорректный идентификатор трека".into()); }
+    let c = state.client.clone();
+    tauri::async_runtime::spawn_blocking(move || c.set_track_repost(TrackId(track_id), reposted)).await
+        .map_err(|e| e.to_string())?.map_err(|e| oauth_net_error(&state, &app, "Не удалось изменить репост", e))?;
+    state.invalidate_home();
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_track_repost(state: State<'_, AppState>, app: tauri::AppHandle, track_id: u64) -> Result<bool, String> {
+    if !state.client.has_token() { return Ok(false); }
+    let c = state.client.clone();
+    tauri::async_runtime::spawn_blocking(move || c.track_reposted(TrackId(track_id))).await
+        .map_err(|e| e.to_string())?.map_err(|e| oauth_net_error(&state, &app, "Не удалось загрузить статус репоста", e))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn toggle_follow_artist(state: State<'_, AppState>, app: tauri::AppHandle, user_id: u64, following: bool) -> Result<(), String> {
+    if user_id == 0 { return Err("Некорректный идентификатор артиста".into()); }
+    let c = state.client.clone();
+    tauri::async_runtime::spawn_blocking(move || c.set_following(UserId(user_id), following)).await
+        .map_err(|e| e.to_string())?.map_err(|e| oauth_net_error(&state, &app, "Не удалось изменить подписку", e))?;
+    if let Some(profile) = state.settings.lock().profile.as_ref() {
+        if let Some(cache) = &state.cache { let _ = cache.kv_delete(&library_cache_key(profile.user_id)); }
+    }
+    state.invalidate_home();
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct ArtistSummaryDto {
+    profile: ProfileDto,
+    following: Option<bool>,
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_artist_summary(state: State<'_, AppState>, app: tauri::AppHandle, user_id: u64) -> Result<ArtistSummaryDto, String> {
+    if user_id == 0 { return Err("Некорректный идентификатор артиста".into()); }
+    let c = state.client.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let uid = UserId(user_id);
+        let profile = profile_dto(c.user(uid)?);
+        let following = if c.has_token() { c.is_following(uid).ok() } else { None };
+        Ok::<_, NetError>(ArtistSummaryDto { profile, following })
+    }).await.map_err(|e| e.to_string())?.map_err(|e| oauth_net_error(&state, &app, "Не удалось загрузить карточку артиста", e))
+}
+
+#[derive(Debug, Serialize)]
+pub struct ArtistProfileDto {
+    profile: ProfileDto,
+    tracks: Vec<Track>,
+    playlists: Vec<Playlist>,
+    following: Option<bool>,
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_artist_profile(state: State<'_, AppState>, app: tauri::AppHandle, user_id: u64) -> Result<ArtistProfileDto, String> {
+    if user_id == 0 { return Err("Некорректный идентификатор артиста".into()); }
+    let c = state.client.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let uid = UserId(user_id);
+        let profile = profile_dto(c.user(uid)?);
+        let mut tracks = c.artist_all_tracks(uid)?;
+        let mut playlists = rc_net::merge_library_playlists(c.all_playlists_without_albums(uid)?, vec![], c.all_album_playlists(uid)?);
+        for t in &mut tracks { upgrade_track(t); }
+        for p in &mut playlists { compact_home_playlist(p); }
+        let following = if c.has_token() { c.is_following(uid).ok() } else { None };
+        Ok::<_, NetError>(ArtistProfileDto { profile, tracks, playlists, following })
+    }).await.map_err(|e| e.to_string())?.map_err(|e| oauth_net_error(&state, &app, "Не удалось загрузить артиста", e))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_related_tracks(state: State<'_, AppState>, track_id: u64) -> Result<Vec<Track>, String> {
+    let c = state.client.clone();
+    tauri::async_runtime::spawn_blocking(move || c.related_tracks(TrackId(track_id))).await
+        .map_err(|e| e.to_string())?.map_err(|e| net_error("Не удалось загрузить похожие треки", e))
+}
+
+#[tauri::command]
+pub async fn search_collections(state: State<'_, AppState>, query: String) -> Result<Vec<Playlist>, String> {
+    let c = state.client.clone();
+    if query.trim().is_empty() { return Ok(Vec::new()); }
+    tauri::async_runtime::spawn_blocking(move || c.search_playlists(query.trim(), 36).map(|p| p.items)).await
+        .map_err(|e| e.to_string())?.map_err(|e| net_error("Поиск подборок", e))
+}
+
+#[derive(Serialize, Default)]
+pub struct StreamInfo {
+    cached: bool,
+    format: Option<String>,
+    bitrate_kbps: Option<u32>,
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_track_stream_info(state: State<'_, AppState>, track_id: u64) -> Result<StreamInfo, String> {
+    let Some(cache) = state.cache.clone() else { return Ok(StreamInfo::default()); };
+    tauri::async_runtime::spawn_blocking(move || {
+        // Metadata only: do not resolve or download audio to paint a badge.
+        let Some(plan) = cache.kv_get_json::<rc_core::StreamPlan>(&format!("sc:plan:{track_id}"), u64::MAX)
+            .map_err(|e| e.to_string())? else { return Ok(StreamInfo::default()); };
+        let cached = match &plan.kind {
+            rc_core::StreamKind::Progressive { url } => cache.has_blob("audio", url),
+            rc_core::StreamKind::Hls { init, segments } => !segments.is_empty()
+                && init.as_ref().is_none_or(|url| cache.has_blob("audio", url))
+                && segments.iter().all(|s| cache.has_blob("audio", &s.url)),
+        };
+        let preset = plan.preset.to_ascii_lowercase();
+        let bitrate_kbps = preset.split(|c: char| !c.is_ascii_alphanumeric())
+            .find_map(|part| part.strip_suffix('k')?.parse().ok());
+        let format = match preset.split('_').next() {
+            Some("aac") => Some("AAC".to_owned()), Some("mp3") => Some("MP3".to_owned()), Some("opus") => Some("Opus".to_owned()),
+            _ => (!plan.mime.is_empty()).then_some(plan.mime),
+        };
+        Ok(StreamInfo { cached, format, bitrate_kbps })
+    }).await.map_err(|e| e.to_string())?
+}
+
 fn account_status(state: &AppState) -> AccountStatusDto {
     let settings = state.settings.lock();
     let profile = settings.profile.clone();
@@ -788,7 +973,7 @@ pub async fn get_home_data(
         likes.extend(cached.likes.into_iter().filter(|track| seen.insert(track.id)));
         followings = cached.followings.into_iter().map(|user| rc_core::User {
             id: UserId(user.id), username: user.username, avatar_url: user.avatar_url,
-            full_name: None, permalink_url: None, followers_count: user.followers_count,
+            full_name: None, city: user.city, permalink_url: None, followers_count: user.followers_count,
             track_count: user.track_count,
         }).collect();
         playlists = cached.playlists.into_iter().take(12).collect();
@@ -920,6 +1105,23 @@ mod tests {
         assert_eq!(cache.len(), COLOR_CACHE_MAX);
         assert_eq!(cache.get("overflow"), Some([7, 7, 7]));
         assert_eq!(cache.get("url-1"), Some([1, 0, 0]));
+    }
+
+    #[test]
+    fn likes_reconcile_inflight_refresh_without_duplicates_or_other_users() {
+        let t = |n| Track { id: TrackId(n), ..Default::default() };
+        let mut c = LikeChanges::default();
+        c.push(8, &t(10), false);
+        let before = c.version;
+        c.push(7, &t(1), true);
+        c.push(8, &t(2), false);
+        c.push(8, &t(3), true);
+        c.push(8, &t(3), true);
+        let mut likes = vec![t(2), t(10)];
+        c.reconcile(before, 8, &mut likes);
+        assert_eq!(likes.iter().map(|t| t.id.0).collect::<Vec<_>>(), vec![3, 10]);
+        update_likes(&mut likes, &t(3), false);
+        assert_eq!(likes, vec![t(10)]);
     }
 
     #[test]

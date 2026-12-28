@@ -1,3 +1,4 @@
+import { DetailLink } from '../detailNavigation';
 import { useEffect, useRef, useState } from 'react';
 import type { HistoryEntry, HomeData, HomeMix, PlayContext, Playlist, ProfileInfo, Track } from '../types';
 import { Artwork } from './Artwork';
@@ -33,7 +34,7 @@ interface HomeViewProps {
 }
 const GENRES = ['Electronic', 'Lo-Fi', 'Hip-Hop', 'Synthwave', 'Ambient', 'Rock', 'Phonk', 'Jazz'];
 const MOODS = [['focus', 'Для работы'], ['phonk', 'Вечерний драйв'], ['chill', 'Расслабление'], ['dance', 'Танцы'], ['night drive', 'Ночная поездка']];
-type CollectionTile = { key: string; title: string; detail: string; art: string | null; open: () => void };
+type CollectionTile = { key: string; title: string; detail: string; art: string | null; track?: Track; open: () => void };
 function distinct<T>(items: T[], key: (item: T) => string | number) {
   const used = new Set<string | number>();
   return items.filter((x) => { const id = key(x); if (used.has(id)) return false; used.add(id); return true; });
@@ -58,7 +59,8 @@ function CollectionCard({ tile }: { tile: CollectionTile }) {
       <Artwork url={tile.art} className="cover-art" iconSize={34} size="small" />
       <span className="cover-play"><PlayIcon size={16} /></span>
     </button>
-    <div className="cover-title" title={tile.title}>{tile.title}</div><div className="cover-artist">{tile.detail}</div>
+    {tile.track ? <><DetailLink className="cover-title" track={tile.track}/><DetailLink className="cover-artist" track={tile.track} artist/></>
+    : <><button type="button" className="cover-title detail-link" onClick={tile.open} title={tile.title}>{tile.title}</button><div className="cover-artist">{tile.detail}</div></>}
   </article>;
 }
 function artistMeta(artist: ProfileInfo) {
@@ -97,7 +99,7 @@ export function HomeView(p: HomeViewProps) {
     .filter(tile => !mixKeys.has(tile.key) && !savedPlaylists.some(saved => saved.key === tile.key));
   const recent = distinct(history.map(h => h.track), t => t.id);
   const trackTile = (t: Track, list: Track[], index: number): CollectionTile => ({
-    key: 'track:' + t.id, title: t.title, detail: t.artist, art: t.artwork_url, open: () => p.onPlayContext(list, index),
+    key: 'track:' + t.id, track: t, title: t.title, detail: t.artist, art: t.artwork_url, open: () => p.onPlayContext(list, index),
   });
   const quick = distinct([...recent.slice(0, 4).map((t, i) => trackTile(t, recent, i)),
     ...likes.slice(0, 4).map((t, i) => trackTile(t, likes, i)), ...savedPlaylists.slice(0,4), ...mixes.slice(0,4),
@@ -185,7 +187,7 @@ export function HomeView(p: HomeViewProps) {
       <section><div className="rc-side-head"><h2>{likes.length} likes</h2><button type="button" className="rc-link" onClick={p.onOpenLikes}>View all</button></div>
         {likes.slice(0,5).map((t,i) => <div className="rc-like-row" key={t.id}>
           <Artwork className="rc-like-art" url={t.artwork_url} size="small" iconSize={14}/>
-          <span className="rc-row-copy"><small>{t.artist}</small><strong>{t.title}</strong></span>
+          <span className="rc-row-copy"><DetailLink className="home-like-artist" track={t} artist/><DetailLink className="home-like-title" track={t}/></span>
           <button className="rc-mini-play" type="button" onClick={() => t.id === p.activeTrackId ? p.onTogglePause() : p.onPlayContext(likes,i)}
             aria-label={t.id === p.activeTrackId && p.playing ? 'Пауза' : `Играть: ${t.title}`}>
             {t.id === p.activeTrackId && p.playing ? <PauseIcon size={14}/> : <PlayIcon size={14}/>}</button></div>)}

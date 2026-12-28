@@ -1,3 +1,4 @@
+import { DetailLink } from '../detailNavigation';
 import type { HistoryEntry, PlayContext, Track } from '../types';
 import { formatCount, formatDuration, formatPlayedAt } from '../format';
 import { Artwork } from './Artwork';
@@ -94,9 +95,9 @@ export function HistoryView({
                   {active && playing ? <PauseIcon size={13} /> : <PlayIcon size={12} />}
                 </button>
                 <div className="history-text">
-                  <div className={`history-title${active ? ' active' : ''}`}>{track.title}</div>
+                  <DetailLink className={active ? "history-title active" : "history-title"} track={track}/>
                   <div className="history-artist">
-                    {track.artist || 'Неизвестный исполнитель'}
+                    <DetailLink track={track} artist/>
                     {track.genre ? ` · ${track.genre}` : ''} · {formatDuration(track.duration_ms)}
                   </div>
                   <div className="history-likes">

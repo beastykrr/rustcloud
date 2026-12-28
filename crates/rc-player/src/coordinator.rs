@@ -95,6 +95,8 @@ pub enum Command {
     SetVolume(f32),
     /// Enable or bypass the 10-band EQ.
     SetEqEnabled(bool),
+    /// EQ input gain; bypass preserves the chosen gain without applying it.
+    SetEqPreamp(f32),
     /// Set one band gain in dB.
     SetEqBand { index: usize, gain_db: f32 },
     /// Load a named preset.
@@ -364,6 +366,7 @@ struct Coordinator {
     /// Consecutive unplayable-track skips since the last successful open (fuse at 3).
     consecutive_failures: u32,
     auto_skip_unavailable: bool,
+    eq_preamp_db: f32,
     pump_rx: Receiver<PumpDone>,
     pump_tx: Sender<PumpDone>,
     devices: Vec<DeviceInfo>,
@@ -404,6 +407,7 @@ impl Coordinator {
             pending_eof: None,
             consecutive_failures: 0,
             auto_skip_unavailable: true,
+            eq_preamp_db: 0.0,
             pump_rx,
             pump_tx,
             devices,
@@ -574,7 +578,14 @@ impl Coordinator {
                 self.audio.params.set_volume(v);
                 self.snapshot.set_volume(v);
             }
+            Command::SetEqPreamp(db) => {
+                if db.is_finite() {
+                    self.eq_preamp_db = db.clamp(-12.0, 12.0);
+                    if self.audio.params.snapshot().eq_enabled { self.audio.params.set_preamp_db(self.eq_preamp_db); }
+                }
+            }
             Command::SetEqEnabled(on) => {
+                self.audio.params.set_preamp_db(if on { self.eq_preamp_db } else { 0.0 });
                 self.audio.params.set_eq_enabled(on);
                 self.publish_eq();
             }
@@ -1383,6 +1394,64 @@ mod tests {
         assert!(failed);
         assert_eq!(handle.snapshot().current, Some(0));
         assert!(!handle.snapshot().playing);
+        player.shutdown();
+    }
+
+    #[test]
+    fn live_callback_eq_rms_60hz_and_8khz() {
+        const RATE: u32 = 48_000;
+        let player = Player::start(PlayerConfig::headless()).unwrap();
+        let handle = player.handle();
+        let audio = player.audio();
+        let mut render = rc_audio::output::output_renderer::<f32>(audio.clone(), 2, RATE);
+        let wait = |predicate: &dyn Fn(rc_audio::ParamsSnapshot) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !predicate(audio.params.snapshot()) {
+                assert!(Instant::now() < deadline, "DSP command did not arrive");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        audio.params.set_playing(true);
+        let mut measure = || {
+            let mut power = [0.0_f64; 2];
+            let epoch = audio.ring.epoch();
+            let mut pcm = [0.0_f32; 960];
+            for block in 0..100 {
+                for i in 0..480 {
+                    let phase = std::f64::consts::TAU * (block * 480 + i) as f64 / f64::from(RATE);
+                    assert!(audio.ring.push((0.02 * (phase * 60.).sin()) as f32, (0.02 * (phase * 8000.).sin()) as f32, epoch));
+                }
+                render(&mut pcm);
+                if block >= 50 {
+                    for pair in pcm.as_chunks::<2>().0 {
+                        for ch in 0..2 { power[ch] += f64::from(pair[ch]).powi(2); }
+                    }
+                }
+            }
+            power.map(|p| (p / 24_000.).sqrt())
+        };
+        handle.set_eq_enabled(false);
+        handle.set_eq_preset("flat");
+        handle.set_eq_band(1, 12.);
+        wait(&|s| !s.eq_enabled && s.gains[1] == 12.);
+        let off = measure();
+        assert!(off.iter().all(|x| *x > 0.005), "callback did not emit signal");
+        handle.set_eq_enabled(true);
+        wait(&|s| s.eq_enabled);
+        let on = measure();
+        let db = |a: f64, b: f64| 20. * (a / b).log10();
+        let (low, high) = (db(on[0], off[0]), db(on[1], off[1]));
+        println!("62 Hz band +12 dB, RMS delta 60 Hz: {low:.4} dB; 8 kHz: {high:.4} dB");
+        assert!((10.5..12.2).contains(&low) && high.abs() < 0.15);
+        handle.set_eq_preset("flat");
+        handle.send(Command::SetEqPreamp(6.));
+        wait(&|s| s.gains[1] == 0. && s.preamp_db == 6.);
+        let pre = measure();
+        for ch in 0..2 { assert!((db(pre[ch], off[ch]) - 6.).abs() < 0.12); }
+        handle.set_eq_enabled(false);
+        wait(&|s| !s.eq_enabled && s.preamp_db == 0.);
+        let bypass = measure();
+        assert!(db(bypass[0], off[0]).abs() < 0.1);
         player.shutdown();
     }
 

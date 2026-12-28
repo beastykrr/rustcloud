@@ -29,6 +29,9 @@ pub struct ThemeSettings {
     pub tint_strength: u8,
     #[serde(rename = "customCssName")]
     pub custom_css_name: String,
+    #[serde(rename = "surfaceStyle")]
+    pub surface_style: String,
+    pub animations_enabled: bool,
 }
 
 impl Default for ThemeSettings {
@@ -39,6 +42,8 @@ impl Default for ThemeSettings {
             seed_color: DEFAULT_SEED.into(),
             tint_strength: 45,
             custom_css_name: String::new(),
+            surface_style: "flat".into(),
+            animations_enabled: true,
         }
     }
 }
@@ -56,6 +61,8 @@ pub struct ProfileRef {
 pub struct EqState {
     pub enabled: bool,
     pub gains: [f32; 10],
+    pub preamp_db: f32,
+    pub preset: String,
 }
 
 impl Default for EqState {
@@ -63,8 +70,25 @@ impl Default for EqState {
         Self {
             enabled: false,
             gains: [0.0; 10],
+            preamp_db: 0.0,
+            preset: "flat".into(),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CustomEqPreset {
+    pub name: String,
+    pub gains: [f32; 10],
+    pub preamp_db: f32,
+}
+
+pub fn preset_name(name: &str) -> Result<&str, String> {
+    let n = name.trim();
+    if n.is_empty() || n.chars().count() > 64 || n.chars().any(char::is_control) {
+        return Err("Название пресета: от 1 до 64 символов, без управляющих знаков".into());
+    }
+    Ok(n)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -76,6 +100,7 @@ pub struct AppStateDto {
     pub theme: ThemeSettings,
     pub volume: f32,
     pub eq: EqState,
+    pub custom_eq_presets: Vec<CustomEqPreset>,
     /// SoundCloud OAuth token used as `Authorization: OAuth <token>` on API requests.
     pub oauth_token: Option<String>,
     /// Hide the window into the system tray instead of exiting on close.
@@ -96,6 +121,7 @@ impl Default for AppStateDto {
             theme: ThemeSettings::default(),
             volume: 0.8,
             eq: EqState::default(),
+            custom_eq_presets: Vec::new(),
             oauth_token: None,
             minimize_to_tray: true,
             unload_webview_in_tray: true,
@@ -143,6 +169,7 @@ fn normalize_base_mode(mode: &str) -> String {
 
 impl ThemeSettings {
     pub fn sanitize(&mut self) {
+        if self.surface_style != "glass" { self.surface_style = "flat".into(); }
         self.tint_strength = self.tint_strength.min(100);
         self.base_mode = normalize_base_mode(&self.base_mode);
         self.seed_color = valid_hex_color(&self.seed_color).unwrap_or_else(|| DEFAULT_SEED.into());
@@ -177,6 +204,17 @@ impl AppStateDto {
 
         self.oauth_token = sanitize_oauth_token(self.oauth_token.as_deref());
 
+        let mut names = HashSet::new();
+        self.custom_eq_presets.retain_mut(|p| {
+            let Ok(name) = preset_name(&p.name) else { return false };
+            if !names.insert(name.to_lowercase()) { return false; }
+            p.name = name.to_owned();
+            p.preamp_db = if p.preamp_db.is_finite() { p.preamp_db.clamp(-12.0, 12.0) } else { 0.0 };
+            for g in &mut p.gains { *g = if g.is_finite() { g.clamp(-24.0, 24.0) } else { 0.0 }; }
+            true
+        });
+        self.custom_eq_presets.truncate(64);
+        self.eq.preamp_db = if self.eq.preamp_db.is_finite() { self.eq.preamp_db.clamp(-12.0, 12.0) } else { 0.0 };
         for gain in &mut self.eq.gains {
             if !gain.is_finite() {
                 *gain = 0.0;
@@ -293,6 +331,23 @@ mod tests {
     }
 
     #[test]
+    fn eq_presets_and_theme_round_trip_and_migrate_old_json() {
+        let mut s: AppStateDto = serde_json::from_str(r#"{"eq":{"enabled":true,"gains":[0,0,0,0,0,0,0,0,0,0]}}"#).unwrap();
+        assert_eq!(s.eq.preamp_db, 0.);
+        assert_eq!(s.theme.surface_style, "flat");
+        assert!(s.theme.animations_enabled && s.custom_eq_presets.is_empty());
+        s.custom_eq_presets.push(CustomEqPreset { name: "Night".into(), gains: [3.; 10], preamp_db: -4. });
+        s.eq.preamp_db = 18.;
+        s.theme.surface_style = "glass".into();
+        s.theme.animations_enabled = false;
+        s.sanitize();
+        assert_eq!(s.eq.preamp_db, 12.);
+        let migrated: AppStateDto = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert_eq!(s, migrated);
+        assert!(preset_name("  ").is_err() && preset_name("bad\nname").is_err());
+    }
+
+    #[test]
     fn stale_ui_state_cannot_revert_backend_account_or_narrow_settings() {
         let live = AppStateDto {
             profile: Some(ProfileRef { username: "current".into(), user_id: 2, avatar_url: None }),
@@ -300,7 +355,7 @@ mod tests {
             theme: ThemeSettings { base_mode: "light".into(), ..Default::default() },
             hardware_acceleration: true,
             volume: 0.65,
-            eq: EqState { enabled: false, gains: [1.0; 10] },
+            eq: EqState { enabled: false, gains: [1.0; 10], ..Default::default() },
             history: vec![entry(1, 5)],
             local_likes: vec![track(1)],
             ..Default::default()
@@ -349,11 +404,13 @@ mod tests {
                 seed_color: "ff5500".into(),
                 tint_strength: 200,
                 custom_css_name: "  custom.css ".into(),
+                ..Default::default()
             },
             volume: 9.0,
             eq: EqState {
                 enabled: true,
                 gains: [99.0; 10],
+                ..Default::default()
             },
             oauth_token: Some("  bad token \n".into()),
             minimize_to_tray: false,
@@ -410,11 +467,13 @@ mod tests {
             seed_color: "#a855f7".into(),
             tint_strength: 12,
             custom_css_name: String::new(),
+            ..Default::default()
         };
         state.volume = 0.35;
         state.eq = EqState {
             enabled: true,
             gains: [1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..Default::default()
         };
         state.oauth_token = Some("  oauth-token_123  ".into());
         state.minimize_to_tray = false;
