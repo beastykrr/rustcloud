@@ -100,12 +100,13 @@ impl StreamFetcher for SoundCloudFetcher {
 /// Map a transport error onto the source contract the coordinator understands.
 fn map_net(e: NetError) -> SourceError {
     match e {
-        NetError::Auth => SourceError::Auth("client_id rejected twice".into()),
+        NetError::Auth | NetError::TokenRejected => SourceError::Auth("SoundCloud rejected the credentials".into()),
         NetError::RateLimited => SourceError::Transient("rate limited by SoundCloud".into()),
         NetError::NotFound => SourceError::Unavailable("track or media no longer exists".into()),
         NetError::DrmProtected => SourceError::Unavailable("drm-protected stream".into()),
         NetError::PreviewOnly => SourceError::Unavailable("go+ preview only".into()),
         NetError::Unavailable => SourceError::Unavailable("track is not streamable".into()),
+        NetError::Api(m) => SourceError::Transient(m),
         NetError::Network(m) => SourceError::Transient(m),
         NetError::Parse(m) => SourceError::Transient(m),
     }
@@ -236,6 +237,10 @@ impl fmt::Debug for SoundCloudStreamSource {
 }
 
 impl StreamSource for SoundCloudStreamSource {
+    fn catalog_track_id(&self) -> u64 {
+        self.track_id.0
+    }
+
     fn id(&self) -> u64 {
         self.id
     }

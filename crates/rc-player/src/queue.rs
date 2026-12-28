@@ -132,6 +132,11 @@ impl Queue {
         self.entries.iter().map(|e| e.source.label()).collect()
     }
 
+    /// Catalog track ids in queue order; repeated tracks retain their separate positions.
+    pub(crate) fn catalog_track_ids(&self) -> Vec<u64> {
+        self.entries.iter().map(|e| e.source.catalog_track_id()).collect()
+    }
+
     /// Stable ids of every entry, in queue order.
     pub fn entry_ids(&self) -> Vec<u64> {
         self.entries.iter().map(|e| e.id).collect()
@@ -168,13 +173,16 @@ impl Queue {
     }
 
     pub fn set_current(&mut self, index: Option<usize>) {
-        self.current = match index {
+        let next = match index {
             Some(i) if i < self.entries.len() => Some(i),
             _ => None,
         };
+        let changed = self.current != next;
+        self.current = next;
         // Keep the shuffle permutation anchored on the selected track, so walking forward with
         // shuffle on visits every entry exactly once instead of skipping what is behind the cursor.
-        if self.shuffle {
+        // Rebuilding when the cursor did not move would reshuffle the tail after every track start.
+        if self.shuffle && changed {
             self.rebuild_order();
         }
     }
@@ -207,9 +215,24 @@ impl Queue {
     }
 
     /// Insert after the current track, which is what "play next" does in the UI.
+    ///
+    /// With shuffle on, rebuild_order() re-randomises the whole tail, so the inserted entry has
+    /// to be pinned directly behind the current track in the permutation — "play next" must mean
+    /// next regardless of shuffle.
     pub fn insert_next(&mut self, source: Arc<dyn StreamSource>) -> u64 {
         let at = self.current.map(|i| i + 1).unwrap_or(0);
-        self.insert_at(at, source)
+        let id = self.next_id;
+        self.next_id += 1;
+        self.entries.insert(at, Entry { id, source });
+        if self.shuffle {
+            self.rebuild_order();
+            if let Some(pos) = self.order.iter().position(|&i| i == at) {
+                self.order.remove(pos);
+                let target = if self.current.is_some() { 1.min(self.order.len()) } else { 0 };
+                self.order.insert(target, at);
+            }
+        }
+        id
     }
 
     fn insert_at(&mut self, at: usize, source: Arc<dyn StreamSource>) -> u64 {
@@ -269,6 +292,31 @@ impl Queue {
         self.order.clear();
     }
 
+    /// Replace the whole queue with `sources` and select `start`.
+    ///
+    /// With shuffle on, the selected entry is anchored at the front of the shuffle order and
+    /// the remaining entries follow in shuffled order. Returns `None` when the list is empty or
+    /// `start` is out of range (the queue is still replaced, with no current entry).
+    pub fn play_context(&mut self, sources: Vec<Arc<dyn StreamSource>>, start: usize) -> Option<usize> {
+        self.entries.clear();
+        self.order.clear();
+        self.current = None;
+        let n = sources.len();
+        for source in sources {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.entries.push(Entry { id, source });
+        }
+        if n == 0 || start >= n {
+            return None;
+        }
+        self.current = Some(start);
+        if self.shuffle {
+            self.rebuild_order();
+        }
+        Some(start)
+    }
+
     fn rebuild_order(&mut self) {
         let n = self.entries.len();
         let mut order: Vec<usize> = (0..n).collect();
@@ -291,11 +339,11 @@ impl Queue {
         self.order.iter().position(|&i| i == index)
     }
 
-    /// Next index to play. `auto` = reached the end of a track, `false` = user pressed "next".
+    /// Next index to play without moving the cursor.
     ///
     /// With `auto`, `RepeatMode::One` returns the current index and `RepeatMode::Off` returns
     /// `None` at the end of the queue. User-initiated "next" always wraps.
-    pub fn advance(&mut self, auto: bool) -> Option<usize> {
+    pub fn peek_next(&self, auto: bool) -> Option<usize> {
         if self.entries.is_empty() {
             return None;
         }
@@ -303,7 +351,7 @@ impl Queue {
             return self.current.or(Some(0));
         }
         let len = self.entries.len();
-        let next = match self.current {
+        match self.current {
             None => Some(0),
             Some(c) => {
                 if self.shuffle {
@@ -320,7 +368,15 @@ impl Queue {
                     Some(0)
                 }
             }
-        };
+        }
+    }
+
+    /// Next index to play. `auto` = reached the end of a track, `false` = user pressed "next".
+    ///
+    /// With `auto`, `RepeatMode::One` returns the current index and `RepeatMode::Off` returns
+    /// `None` at the end of the queue. User-initiated "next" always wraps.
+    pub fn advance(&mut self, auto: bool) -> Option<usize> {
+        let next = self.peek_next(auto);
         if let Some(i) = next {
             self.current = Some(i);
         }
@@ -387,6 +443,31 @@ mod tests {
         q.set_current(Some(0));
         q.insert_next(src("c"));
         assert_eq!(labels(&q), vec!["a.wav", "c.wav", "b.wav"]);
+    }
+
+    #[test]
+    fn insert_next_plays_immediately_after_current_with_shuffle_on() {
+        let mut q = Queue::with_seed(0x5EED);
+        for n in ["a", "b", "c", "d", "e"] {
+            q.push(src(n));
+        }
+        q.set_shuffle(true);
+        q.set_current(Some(2));
+        let id = q.insert_next(src("x"));
+        let inserted = q.index_of_track(TrackId(id)).expect("inserted entry exists");
+        assert_eq!(inserted, 3, "inserted directly after current in storage");
+        assert_eq!(q.peek_next(false), Some(inserted), "shuffle must respect play-next");
+        assert_eq!(q.peek_next(true), Some(inserted), "auto-advance must pick play-next too");
+        let start = q.current_index().unwrap();
+        let mut seen = vec![start];
+        for _ in 0..5 {
+            seen.push(q.advance(false).unwrap());
+        }
+        assert_eq!(q.advance(false), Some(start), "cycle wraps back to the original anchor");
+        seen.sort_unstable();
+        let mut expected: Vec<usize> = (0..6).collect();
+        expected.sort_unstable();
+        assert_eq!(seen, expected, "shuffle still visits every entry exactly once");
     }
 
     #[test]
@@ -503,5 +584,66 @@ mod tests {
         assert_eq!(RepeatMode::Off.next(), RepeatMode::All);
         assert_eq!(RepeatMode::All.next(), RepeatMode::One);
         assert_eq!(RepeatMode::One.next(), RepeatMode::Off);
+    }
+
+    #[test]
+    fn play_context_replaces_queue_and_starts_at_selected_index() {
+        let mut q = Queue::new();
+        q.push(src("old"));
+        q.set_current(Some(0));
+        let picked = q.play_context(vec![src("a"), src("b"), src("c")], 1).unwrap();
+        assert_eq!(picked, 1);
+        assert_eq!(labels(&q), vec!["a.wav", "b.wav", "c.wav"]);
+        assert_eq!(q.current_index(), Some(1));
+        assert_eq!(q.current().unwrap().label(), "b.wav");
+        assert_eq!(q.peek_next(true), Some(2));
+        // Out-of-range start still replaces the queue but has no current entry.
+        assert_eq!(q.play_context(vec![src("x")], 4), None);
+        assert_eq!(labels(&q), vec!["x.wav"]);
+        assert_eq!(q.current_index(), None);
+    }
+
+    #[test]
+    fn play_context_with_shuffle_keeps_selected_first_then_visits_everything() {
+        let mut q = Queue::with_seed(11);
+        q.set_shuffle(true);
+        let sources = (0..6).map(|i| src(&format!("t{i}"))).collect();
+        assert_eq!(q.play_context(sources, 3), Some(3));
+        assert_eq!(q.current_index(), Some(3), "selected track plays first");
+        let mut seen = vec![3usize];
+        while let Some(next) = q.advance(true) {
+            assert!(!seen.contains(&next), "shuffle repeated index {next} before the end");
+            seen.push(next);
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, vec![0, 1, 2, 3, 4, 5]);
+        // Re-selecting the same index must not reshuffle the remaining order.
+        let mut q2 = Queue::with_seed(5);
+        q2.set_shuffle(true);
+        let sources = (0..5).map(|i| src(&format!("s{i}"))).collect();
+        q2.play_context(sources, 0);
+        let order: Vec<usize> = std::iter::from_fn(|| q2.advance(false)).take(4).collect();
+        let mut q3 = Queue::with_seed(5);
+        q3.set_shuffle(true);
+        let sources = (0..5).map(|i| src(&format!("s{i}"))).collect();
+        q3.play_context(sources, 0);
+        q3.set_current(Some(0));
+        let order2: Vec<usize> = std::iter::from_fn(|| q3.advance(false)).take(4).collect();
+        assert_eq!(order, order2);
+    }
+
+    #[test]
+    fn peek_next_matches_advance_without_moving_cursor() {
+        let mut q = Queue::new();
+        for n in ["a", "b", "c"] {
+            q.push(src(n));
+        }
+        q.set_current(Some(1));
+        assert_eq!(q.peek_next(true), Some(2));
+        assert_eq!(q.current_index(), Some(1), "peek must not move the cursor");
+        assert_eq!(q.advance(true), Some(2));
+        assert_eq!(q.peek_next(true), None);
+        q.set_repeat(RepeatMode::All);
+        assert_eq!(q.peek_next(true), Some(0));
     }
 }

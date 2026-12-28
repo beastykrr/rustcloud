@@ -86,7 +86,7 @@ pub enum PrefetchPhase {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlayerEvent {
     // ---- user intent ----
-    Play { track: TrackId, next: Option<TrackId> },
+    Play { track: TrackId, next: Option<TrackId>, target_ms: u64 },
     Seek { target_ms: u64 },
     TogglePause,
     Pause,
@@ -205,12 +205,12 @@ impl Fsm {
         use Effect::*;
         let mut fx = Vec::new();
         match event {
-            PlayerEvent::Play { track, next } => {
+            PlayerEvent::Play { track, next, target_ms } => {
                 let gen = self.fresh();
                 self.desired_playing = true;
-                self.phase = PlaybackPhase::Starting { gen, track, target_ms: 0, resolve: true };
+                self.phase = PlaybackPhase::Starting { gen, track, target_ms, resolve: true };
                 fx.push(CancelOlder { keep: gen });
-                fx.push(BeginResolve { gen, track, target_ms: 0 });
+                fx.push(BeginResolve { gen, track, target_ms });
                 self.schedule_prefetch(&mut fx, next);
             }
             PlayerEvent::Seek { target_ms } => {
@@ -258,9 +258,22 @@ impl Fsm {
             }
             PlayerEvent::TogglePause => match self.phase.clone() {
                 PlaybackPhase::Idle | PlaybackPhase::Failed { .. } => {}
-                PlaybackPhase::Starting { .. } | PlaybackPhase::Rebinding { .. } => {
-                    // Before first audio: remember the intent; applied when AudioStarted arrives.
+                PlaybackPhase::Starting { .. } => {
+                    // Before first audio: remember the intent and silence the ring immediately so
+                    // the first decoded frames cannot start playing behind the user's back.
                     self.desired_playing = !self.desired_playing;
+                    fx.push(if self.desired_playing { ResumeAudio } else { PauseAudio });
+                }
+                PlaybackPhase::Rebinding { gen, track, target_ms, cause, .. } => {
+                    self.desired_playing = !self.desired_playing;
+                    self.phase = PlaybackPhase::Rebinding {
+                        gen,
+                        track,
+                        target_ms,
+                        resume: self.desired_playing,
+                        cause,
+                    };
+                    fx.push(if self.desired_playing { ResumeAudio } else { PauseAudio });
                 }
                 PlaybackPhase::Playing { gen, track } | PlaybackPhase::Starved { gen, track } => {
                     self.desired_playing = false;
@@ -276,20 +289,49 @@ impl Fsm {
             PlayerEvent::Pause => {
                 if self.desired_playing {
                     self.desired_playing = false;
-                    if let PlaybackPhase::Playing { gen, track } | PlaybackPhase::Starved { gen, track } =
-                        self.phase.clone()
-                    {
-                        self.phase = PlaybackPhase::Paused { gen, track };
-                        fx.push(PauseAudio);
+                    match self.phase.clone() {
+                        PlaybackPhase::Playing { gen, track }
+                        | PlaybackPhase::Starved { gen, track } => {
+                            self.phase = PlaybackPhase::Paused { gen, track };
+                            fx.push(PauseAudio);
+                        }
+                        PlaybackPhase::Starting { .. } => {
+                            fx.push(PauseAudio);
+                        }
+                        PlaybackPhase::Rebinding { gen, track, target_ms, cause, .. } => {
+                            self.phase = PlaybackPhase::Rebinding {
+                                gen,
+                                track,
+                                target_ms,
+                                resume: false,
+                                cause,
+                            };
+                        }
+                        _ => {}
                     }
                 }
             }
             PlayerEvent::Resume => {
                 if !self.desired_playing {
                     self.desired_playing = true;
-                    if let PlaybackPhase::Paused { gen, track } = self.phase.clone() {
-                        self.phase = PlaybackPhase::Playing { gen, track };
-                        fx.push(ResumeAudio);
+                    match self.phase.clone() {
+                        PlaybackPhase::Paused { gen, track } => {
+                            self.phase = PlaybackPhase::Playing { gen, track };
+                            fx.push(ResumeAudio);
+                        }
+                        PlaybackPhase::Starting { .. } => {
+                            fx.push(ResumeAudio);
+                        }
+                        PlaybackPhase::Rebinding { gen, track, target_ms, cause, .. } => {
+                            self.phase = PlaybackPhase::Rebinding {
+                                gen,
+                                track,
+                                target_ms,
+                                resume: true,
+                                cause,
+                            };
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -465,7 +507,7 @@ mod tests {
 
     /// Play T1 with T2 queued as next, resolve the stream and start audio.
     fn playing(fsm: &mut Fsm) -> Generation {
-        let fx = fsm.handle(PlayerEvent::Play { track: T1, next: Some(T2) });
+        let fx = fsm.handle(PlayerEvent::Play { track: T1, next: Some(T2), target_ms: 0 });
         let gen = main_gen(&fx);
         assert!(matches!(fsm.phase(), PlaybackPhase::Starting { resolve: true, .. }));
         let fx = fsm.handle(PlayerEvent::StreamReady { gen });
@@ -529,7 +571,7 @@ mod tests {
     #[test]
     fn scenario1_seek_while_plan_is_known_goes_straight_to_decode() {
         let mut fsm = Fsm::new();
-        let fx = fsm.handle(PlayerEvent::Play { track: T1, next: None });
+        let fx = fsm.handle(PlayerEvent::Play { track: T1, next: None, target_ms: 0 });
         let gen = main_gen(&fx);
         let fx = fsm.handle(PlayerEvent::StreamReady { gen });
         assert_eq!(gen, main_gen(&fx)); // now Starting{resolve:false}
@@ -655,7 +697,7 @@ mod tests {
     #[test]
     fn scenario4_drm_failure_is_terminal_until_next_play() {
         let mut fsm = Fsm::new();
-        let fx = fsm.handle(PlayerEvent::Play { track: T1, next: Some(T2) });
+        let fx = fsm.handle(PlayerEvent::Play { track: T1, next: Some(T2), target_ms: 0 });
         let gen = main_gen(&fx);
         let fx = fsm.handle(PlayerEvent::StreamFailed { gen, failure: Failure::DrmProtected, retryable: false });
         assert!(matches!(fx.as_slice(), [Effect::CancelOlder { keep: g }] if *g == gen));
@@ -669,7 +711,7 @@ mod tests {
         assert!(matches!(fsm.phase(), PlaybackPhase::Failed { .. }));
 
         // A new Play recovers with a fresh generation.
-        let fx = fsm.handle(PlayerEvent::Play { track: T3, next: None });
+        let fx = fsm.handle(PlayerEvent::Play { track: T3, next: None, target_ms: 0 });
         let gen2 = main_gen(&fx);
         assert!(gen2 > gen);
         assert!(matches!(fsm.phase(), PlaybackPhase::Starting { gen: g, track: T3, resolve: true, .. } if *g == gen2));
@@ -678,9 +720,9 @@ mod tests {
     #[test]
     fn pause_before_first_audio_is_applied_on_audio_started() {
         let mut fsm = Fsm::new();
-        let fx = fsm.handle(PlayerEvent::Play { track: T1, next: None });
+        let fx = fsm.handle(PlayerEvent::Play { track: T1, next: None, target_ms: 0 });
         let gen = main_gen(&fx);
-        assert!(fsm.handle(PlayerEvent::TogglePause).is_empty());
+        assert_eq!(fsm.handle(PlayerEvent::TogglePause), vec![Effect::PauseAudio]);
         assert!(!fsm.desired_playing());
         let fx = fsm.handle(PlayerEvent::StreamReady { gen });
         assert!(matches!(fx.as_slice(), [Effect::BeginDecode { .. }]));

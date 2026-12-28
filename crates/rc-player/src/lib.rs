@@ -35,10 +35,13 @@ use parking_lot::Mutex;
 use rc_audio::SharedAudio;
 use rc_core::{EqBandSetting, Failure, PlaybackPhase};
 
-pub use coordinator::{Command, Player, PlayerConfig, PlayerEventOut, PlayerHandle};
+pub use coordinator::{Command, Player, PlayerConfig, PlayerEventOut, PlayerHandle, QueueRemoval};
 pub use online::{SoundCloudFetcher, SoundCloudStreamSource, StreamFetcher};
 pub use queue::{Queue, RepeatMode};
-pub use source::{AbortHandle, LocalFileSource, OpenedStream, SourceError, StreamFeeder, StreamSource};
+pub use source::{
+    AbortHandle, LocalFileSource, OpenedStream, SourceError, StreamFeeder, StreamSource,
+    UnavailableSource,
+};
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -56,8 +59,10 @@ pub struct PlayerSnapshot {
     pub phase: &'static str,
     /// Index of the current track inside the queue, `None` when idle.
     pub current: Option<usize>,
-    /// Label of every queued track, in queue order.
-    pub queue: Vec<String>,
+    /// Number of entries in the queue. Full queue contents are fetched separately via paging.
+    pub queue_len: usize,
+    /// Index of the track that will play next (respects shuffle and repeat), if any.
+    pub next: Option<usize>,
     /// Last error shown to the user, cleared on the next successful start.
     pub error: Option<String>,
     /// Ring underruns since the stream was opened (audible glitches).
@@ -80,7 +85,8 @@ impl Default for PlayerSnapshot {
             playing: false,
             phase: "idle",
             current: None,
-            queue: Vec::new(),
+            queue_len: 0,
+            next: None,
             error: None,
             underruns: 0,
             volume: 0.8,
@@ -98,7 +104,8 @@ impl Default for PlayerSnapshot {
 struct SnapshotState {
     duration_ms: u64,
     current: Option<usize>,
-    queue: Vec<String>,
+    queue_len: usize,
+    next: Option<usize>,
     error: Option<String>,
     device: Option<String>,
     eq_gains: [f32; 10],
@@ -109,7 +116,8 @@ impl Default for SnapshotState {
         Self {
             duration_ms: 0,
             current: None,
-            queue: Vec::new(),
+            queue_len: 0,
+            next: None,
             error: None,
             device: None,
             eq_gains: [0.0; 10],
@@ -221,11 +229,11 @@ impl Snapshot {
         self.repeat.store(repeat_code(mode), Ordering::Relaxed);
     }
 
-    /// Replace the queue and clamp the cursor in the same lock acquisition.
-    pub(crate) fn set_queue(&self, queue: Vec<String>) {
+    /// Replace the queue length and clamp the cursor in the same lock acquisition.
+    pub(crate) fn set_queue(&self, queue_len: usize) {
         let mut g = self.state.lock();
-        g.queue = queue;
-        if g.current.map(|i| i >= g.queue.len()).unwrap_or(false) {
+        g.queue_len = queue_len;
+        if g.current.map(|i| i >= g.queue_len).unwrap_or(false) {
             g.current = None;
         }
     }
@@ -233,7 +241,15 @@ impl Snapshot {
     pub(crate) fn set_current(&self, index: Option<usize>) {
         let mut g = self.state.lock();
         g.current = match index {
-            Some(i) if i < g.queue.len() => Some(i),
+            Some(i) if i < g.queue_len => Some(i),
+            _ => None,
+        };
+    }
+
+    pub(crate) fn set_next(&self, index: Option<usize>) {
+        let mut g = self.state.lock();
+        g.next = match index {
+            Some(i) if i < g.queue_len => Some(i),
             _ => None,
         };
     }
@@ -256,7 +272,7 @@ impl Snapshot {
     /// observe `current == 3` together with a two-element queue.
     pub(crate) fn read(&self) -> PlayerSnapshot {
         let mut g = self.state.lock();
-        if g.current.map(|i| i >= g.queue.len()).unwrap_or(false) {
+        if g.current.map(|i| i >= g.queue_len).unwrap_or(false) {
             g.current = None;
         }
         PlayerSnapshot {
@@ -265,7 +281,8 @@ impl Snapshot {
             playing: self.playing.load(Ordering::Relaxed),
             phase: phase_name(self.phase.load(Ordering::Relaxed)),
             current: g.current,
-            queue: g.queue.clone(),
+            queue_len: g.queue_len,
+            next: g.next,
             error: g.error.clone(),
             underruns: self.audio.underruns(),
             volume: f32::from_bits(self.volume_bits.load(Ordering::Relaxed)),
@@ -335,21 +352,21 @@ mod tests {
     fn snapshot_reads_are_coherent() {
         let s = snap(0.8);
         s.set_phase(PHASE_PLAYING);
-        s.set_queue(vec!["a".into(), "b".into(), "c".into()]);
+        s.set_queue(3);
         s.set_current(Some(2));
         let out = s.read();
         assert_eq!(out.phase, "playing");
         assert_eq!(out.current, Some(2));
-        assert_eq!(out.queue.len(), 3);
+        assert_eq!(out.queue_len, 3);
     }
 
     #[test]
     fn shrinking_the_queue_clears_a_stale_cursor() {
         let s = snap(0.8);
-        s.set_queue(vec!["a".into(), "b".into()]);
+        s.set_queue(2);
         s.set_current(Some(1));
         assert_eq!(s.read().current, Some(1));
-        s.set_queue(vec!["a".into()]);
+        s.set_queue(1);
         assert_eq!(s.read().current, None, "cursor must not point past the queue");
     }
 

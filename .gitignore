@@ -19,7 +19,30 @@ desktop.ini
 # Cargo
 **/*.rs.bk
 
+# Tauri desktop app: frontend deps, build output and generated schemas
+node_modules/
+apps/rustcloud-tauri/dist/
+apps/rustcloud-tauri/src-tauri/gen/
+
 # Vendored third-party tooling / reference material, tracked elsewhere
 /context-mode/
 /frontend-design/
 /i18n-l10n/
+
+# Release output and local-only state (never publish)
+dist/
+dist-release/
+data/
+settings.json
+portable.txt
+.env*
+*.tmp
+*.temp
+~$*
+/AGENTS.md
+/.codex/
+/.claude/
+*.pfx
+*.p12
+*.key
+*.pem

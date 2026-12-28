@@ -32,6 +32,7 @@ pub struct User {
     pub id: UserId,
     pub username: String,
     pub full_name: Option<String>,
+    pub city: Option<String>,
     pub avatar_url: Option<String>,
     pub permalink_url: Option<String>,
     pub followers_count: Option<u64>,
@@ -61,6 +62,12 @@ pub struct Track {
     pub streamable: bool,
     pub access: TrackAccess,
     pub waveform_url: Option<String>,
+    pub comment_count: Option<u64>,
+    pub reposts_count: Option<u64>,
+    pub artist_avatar: Option<String>,
+    pub artist_city: Option<String>,
+    pub artist_followers: Option<u64>,
+    pub artist_tracks_count: Option<u64>,
     pub label_name: Option<String>,
     pub explicit: bool,
 }
@@ -84,7 +91,39 @@ pub struct Playlist {
     pub duration_ms: u64,
     pub permalink_url: String,
     pub is_album: bool,
+    pub created_at: Option<String>,
+    /// Set by the library merge: `"own"`, `"liked"` or `"album"`.
+    #[serde(default)]
+    pub source: Option<String>,
     pub tracks: Vec<Track>,
+}
+
+/// A SoundCloud track comment (threaded timestamps are milliseconds from the track start).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Comment {
+    pub id: u64,
+    pub body: String,
+    pub timestamp_ms: u64,
+    pub created_at: Option<String>,
+    pub username: String,
+    pub avatar_url: Option<String>,
+    /// SoundCloud user id of the comment author (`user.id` / top-level `user_id`).
+    pub user_id: Option<u64>,
+    /// True when the comment author is the track owner.
+    pub is_track_author: bool,
+    /// Parent comment id when the API provides one (`parent_id` / `reply_to.id`).
+    pub parent_id: Option<u64>,
+    /// True for replies, either explicit (`parent_id`) or inferred from a leading `@handle`.
+    pub is_reply: bool,
+    /// Username or `@handle` this comment replies to, when known.
+    pub reply_to: Option<String>,
+}
+
+/// One page of track comments; `next_href` is the cursor URL for the next page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CommentsPage {
+    pub comments: Vec<Comment>,
+    pub next_href: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]

@@ -122,6 +122,9 @@ pub trait StreamSource: Send + Sync + fmt::Debug {
     /// Stable identifier used to decide whether a queued request is still relevant.
     fn id(&self) -> u64;
 
+    /// Catalog identity for reconciling a UI queue; distinct from this source instance's id.
+    fn catalog_track_id(&self) -> u64 { self.id() }
+
     /// Human-readable label for diagnostics.
     fn label(&self) -> String;
 
@@ -303,6 +306,67 @@ impl StreamFeeder {
 
     pub fn writer(&self) -> &GrowingBuffer {
         &self.writer
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Unplayable placeholder source
+// ---------------------------------------------------------------------------------------------
+
+/// A source that immediately reports [`SourceError::Unavailable`].
+///
+/// Used to keep queue indices aligned with the UI list when a track cannot be streamed (DRM,
+/// Go+, region lock). The coordinator treats the failure as skippable and advances to the next
+/// entry, with a fuse after three consecutive failures.
+#[derive(Debug, Clone)]
+pub struct UnavailableSource {
+    id: u64,
+    catalog_id: Option<u64>,
+    label: String,
+    duration_ms: u64,
+    reason: String,
+}
+
+impl UnavailableSource {
+    pub fn new(label: impl Into<String>, reason: impl Into<String>, duration_ms: u64) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            catalog_id: None,
+            label: label.into(),
+            duration_ms,
+            reason: reason.into(),
+        }
+    }
+
+    pub fn with_track_id(mut self, track_id: u64) -> Self {
+        self.catalog_id = Some(track_id);
+        self
+    }
+}
+
+impl StreamSource for UnavailableSource {
+    fn catalog_track_id(&self) -> u64 {
+        self.catalog_id.unwrap_or(self.id)
+    }
+
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+
+    fn duration_ms(&self) -> u64 {
+        self.duration_ms
+    }
+
+    fn open_at(&self, _start_ms: u64, abort: &AbortHandle) -> Result<OpenedStream, SourceError> {
+        if abort.is_aborted() {
+            return Err(SourceError::Aborted);
+        }
+        Err(SourceError::Unavailable(self.reason.clone()))
     }
 }
 

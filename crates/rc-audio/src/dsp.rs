@@ -239,7 +239,7 @@ impl SmoothedParam {
     }
 
     #[inline]
-    pub fn next(&mut self) -> f32 {
+    pub fn next_sample(&mut self) -> f32 {
         if self.remaining > 0 {
             self.remaining -= 1;
             if self.remaining == 0 {
@@ -365,17 +365,18 @@ struct Band {
     target: BiquadCoeffs,
     state: StereoState,
     requested: BiquadCoeffs,
+    remaining: u32,
     active: bool,
 }
 
 struct Eq {
     bands: Vec<Band>,
-    smooth: f32,
+    ramp_frames: u32,
 }
 
 impl Eq {
     fn new(sample_rate: f32, smooth_time_s: f32) -> Self {
-        let smooth = 1.0 - (-1.0 / (smooth_time_s.max(0.0005) * sample_rate.max(1.0))).exp();
+        let ramp_frames = (3.0 * smooth_time_s.max(0.0005) * sample_rate.max(1.0)).round().max(1.0) as u32;
         let mut bands = Vec::with_capacity(EQ_BAND_COUNT);
         for _ in 0..EQ_BAND_COUNT {
             bands.push(Band {
@@ -383,10 +384,11 @@ impl Eq {
                 target: BiquadCoeffs::IDENTITY,
                 state: StereoState::default(),
                 requested: BiquadCoeffs::IDENTITY,
+                remaining: 0,
                 active: false,
             });
         }
-        Self { bands, smooth: smooth.clamp(1e-5, 0.5) }
+        Self { bands, ramp_frames }
     }
 
     fn update_targets(&mut self, snapshot: &ParamsSnapshot, sample_rate: f32) {
@@ -395,6 +397,7 @@ impl Eq {
             if coeffs != band.requested {
                 band.requested = coeffs;
                 band.target = coeffs;
+                band.remaining = self.ramp_frames;
             }
             band.active = band.active || coeffs != BiquadCoeffs::IDENTITY || band.target != BiquadCoeffs::IDENTITY;
         }
@@ -404,12 +407,20 @@ impl Eq {
     fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
         let mut l = l;
         let mut r = r;
-        let k = self.smooth;
         for band in self.bands.iter_mut() {
             if !band.active {
                 continue;
             }
-            band.current.blend(&band.target, k);
+            // Bounded ramp: an asymptotic f32 smoother can stall several ULPs
+            // away from target and shift a low-frequency pole by multiple dB.
+            if band.remaining > 0 {
+                if band.remaining == 1 {
+                    band.current = band.target;
+                } else {
+                    band.current.blend(&band.target, 1.0 / band.remaining as f32);
+                }
+                band.remaining -= 1;
+            }
             if !band.current.is_finite() || !band.state.is_finite() {
                 band.current = BiquadCoeffs::IDENTITY;
                 band.target = BiquadCoeffs::IDENTITY;
@@ -472,7 +483,14 @@ impl Limiter {
             return (0.0, 0.0);
         }
         // Required gain for this frame; attack is instantaneous, release is smoothed.
-        let needed = if peak > self.threshold { self.threshold / peak } else { 1.0 };
+        // A smooth knee: unity slope at entry and a bounded output asymptotically
+        // approaching the ceiling. No allocations, lookahead or per-frame transcendental.
+        let width = 0.10;
+        let knee = self.threshold - width;
+        let needed = if peak > knee {
+            let over = peak - knee;
+            (knee + width * (over / (width + over))) / peak
+        } else { 1.0 };
         if needed < self.gain {
             self.gain = needed;
         } else {
@@ -648,10 +666,10 @@ impl Processor {
     /// Process one stereo frame. All parameter smoothing advances here.
     #[inline]
     pub fn process_frame(&mut self, l: f32, r: f32) -> (f32, f32) {
-        let t = self.transport.next();
-        let vol = self.volume.next() * self.preamp.next() * self.normalize.next();
-        let resume = self.resume.next();
-        let eq_mix = self.eq_mix.next();
+        let t = self.transport.next_sample();
+        let vol = self.volume.next_sample() * self.preamp.next_sample() * self.normalize.next_sample();
+        let resume = self.resume.next_sample();
+        let eq_mix = self.eq_mix.next_sample();
 
         let l = sanitize_sample(l) * vol;
         let r = sanitize_sample(r) * vol;
@@ -727,19 +745,19 @@ mod tests {
         p.set_target(1.0, 100);
         let mut last = 0.0;
         for _ in 0..100 {
-            let v = p.next();
+            let v = p.next_sample();
             assert!(v >= last);
             last = v;
         }
         assert!((last - 1.0).abs() < 1e-6);
         assert!(p.is_settled());
-        assert_eq!(p.next(), 1.0);
+        assert_eq!(p.next_sample(), 1.0);
         // Retarget mid-ramp continues from the current value without a jump.
         p.set_target(0.0, 50);
-        let first = p.next();
+        let first = p.next_sample();
         assert!(first < 1.0 && (1.0 - first) < 0.05);
         for _ in 0..60 {
-            p.next();
+            p.next_sample();
         }
         assert_eq!(p.current(), 0.0);
     }

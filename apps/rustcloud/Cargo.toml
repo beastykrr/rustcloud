@@ -15,10 +15,7 @@ rc-core.workspace = true
 rc-audio.workspace = true
 rc-net.workspace = true
 rc-cache.workspace = true
-rc-plugin.workspace = true
 rc-theme.workspace = true
-rc-i18n.workspace = true
-rc-integrations.workspace = true
 rc-player.workspace = true
 eframe.workspace = true
 egui.workspace = true
@@ -30,6 +27,3 @@ parking_lot.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6.2"
-
-[dev-dependencies]
-tempfile.workspace = true

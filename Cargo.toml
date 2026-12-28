@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "apps/rustcloud",
+    "apps/rustcloud-tauri/src-tauri",
     "crates/rc-core",
     "crates/rc-audio",
     "crates/rc-net",
@@ -15,11 +16,9 @@ members = [
 exclude = [".scratch"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
-rust-version = "1.85"
 license = "MIT"
-description = "Native Rust desktop client for SoundCloud"
 
 [workspace.dependencies]
 # Internal crates
@@ -27,28 +26,22 @@ rc-core = { path = "crates/rc-core" }
 rc-audio = { path = "crates/rc-audio" }
 rc-net = { path = "crates/rc-net" }
 rc-cache = { path = "crates/rc-cache" }
-rc-plugin = { path = "crates/rc-plugin" }
 rc-theme = { path = "crates/rc-theme" }
-rc-i18n = { path = "crates/rc-i18n" }
-rc-integrations = { path = "crates/rc-integrations" }
 rc-player = { path = "crates/rc-player" }
 
 # Common
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.24"
-anyhow = "1.0.105"
 parking_lot = "0.13.0"
 crossbeam-channel = "0.5.17"
 url = "2.5.9"
 sha2 = "0.11.3"
 crc32fast = "1.5.6"
-directories = "6.0.0"
 unic-langid = "0.9.6"
 sys-locale = "0.3.2"
 notify = "9.0.1"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
-base64 = "0.23.1"
 
 # Network
 ureq = { version = "3.6.0", default-features = false, features = ["native-tls", "gzip", "json"] }
@@ -56,27 +49,19 @@ ureq = { version = "3.6.0", default-features = false, features = ["native-tls", 
 # Audio
 cpal = "0.18.2"
 symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "aac", "flac", "wav", "pcm", "isomp4", "id3v2", "id3v1", "opt-simd"] }
-rubato = "5.1.1"
 rustfft = "6.4.1"
 
 # Storage
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 
-# Plugins
-wasmi = "2.0.6"
-wat = "1.264.0"
 
 # UI
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard", "links", "system_fonts", "accesskit", "x11", "wayland"] }
 egui = "0.38.1"
 
-# OS integrations
-windows = "0.101.0"
-souvlaki = { version = "0.9.3", default-features = false }
 
 # Dev
 tempfile = "3.27.0"
-proptest = "1.12.0"
 
 [profile.release]
 opt-level = 3

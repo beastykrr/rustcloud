@@ -18,8 +18,6 @@ struct State {
     closed: bool,
     cancelled: bool,
     error: Option<String>,
-    /// Total bytes ever discarded from the front; only used if `discard` is ever enabled.
-    offset: u64,
 }
 
 struct Inner {
@@ -39,7 +37,7 @@ impl GrowingBuffer {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Inner {
-                state: Mutex::new(State { data: Vec::new(), closed: false, cancelled: false, error: None, offset: 0 }),
+                state: Mutex::new(State { data: Vec::new(), closed: false, cancelled: false, error: None }),
                 cv: Condvar::new(),
             }),
             pos: 0,
@@ -158,7 +156,7 @@ impl GrowingBuffer {
         loop {
             if st.cancelled {
                 let msg = st.error.clone().unwrap_or_else(|| "stream cancelled".into());
-                return Err(io::Error::new(io::ErrorKind::Other, msg));
+                return Err(io::Error::other(msg));
             }
             let len = st.data.len() as u64;
             if self.pos < len {

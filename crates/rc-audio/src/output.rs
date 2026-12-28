@@ -219,7 +219,7 @@ pub fn list_output_devices() -> Vec<DeviceInfo> {
         }
     }
     // Put the default device first.
-    out.sort_by(|a, b| b.is_default.cmp(&a.is_default));
+    out.sort_by_key(|a| std::cmp::Reverse(a.is_default));
     out
 }
 
@@ -327,28 +327,23 @@ fn build_stream(
     ))
 }
 
-fn run_stream<T>(
-    device: &Device,
-    config: StreamConfig,
-    audio: &Arc<SharedAudio>,
-    lost: &Arc<LostFlag>,
-) -> Result<cpal::Stream, String>
+/// Production output callback without device setup. The same renderer can be driven
+/// offline for PCM-level regression tests. No allocation or I/O inside the callback.
+pub fn output_renderer<T>(audio: Arc<SharedAudio>, channels: usize, rate: u32) -> impl FnMut(&mut [T])
 where
     T: SizedSample + FromSample<f32> + Send + 'static,
 {
-    let channels = config.channels.max(1) as usize;
-    let rate = config.sample_rate.max(1);
-    let shared = audio.clone();
-    let ring = audio.ring.clone();
-    let params = audio.params.clone();
-    let tap = audio.tap.clone();
-    let lost_cb = lost.clone();
+    let channels = channels.max(1);
+    let shared = audio;
+    let ring = shared.ring.clone();
+    let params = shared.params.clone();
+    let tap = shared.tap.clone();
 
     let mut proc = Processor::new(rate);
     let mut was_starving = false;
     let silence = T::from_sample(0.0f32);
 
-    let data_cb = move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
+    move |data: &mut [T]| {
         let frames = data.len() / channels;
         if frames == 0 {
             return;
@@ -429,8 +424,23 @@ where
             was_starving = false;
         }
         proc.housekeeping();
-    };
+    }
+}
 
+fn run_stream<T>(
+    device: &Device,
+    config: StreamConfig,
+    audio: &Arc<SharedAudio>,
+    lost: &Arc<LostFlag>,
+) -> Result<cpal::Stream, String>
+where
+    T: SizedSample + FromSample<f32> + Send + 'static,
+{
+    let channels = config.channels.max(1) as usize;
+    let rate = config.sample_rate.max(1);
+    let mut render = output_renderer::<T>(audio.clone(), channels, rate);
+    let data_cb = move |data: &mut [T], _: &cpal::OutputCallbackInfo| render(data);
+    let lost_cb = lost.clone();
     let error_cb = move |err: cpal::Error| {
         match err.kind() {
             // Xruns and realtime-denied are informational: audio keeps flowing.
@@ -629,7 +639,7 @@ mod tests {
         // Gapless boundary: position zero until the queued frames are consumed.
         a.reset_clock();
         let e = a.ring.advance_epoch();
-        for i in 0..480 {
+        for _ in 0..480 {
             assert!(a.ring.push(0.01, 0.01, e));
         }
         a.mark_track_boundary();

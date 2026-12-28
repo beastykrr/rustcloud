@@ -12,4 +12,3 @@ symphonia.workspace = true
 rustfft.workspace = true
 crossbeam-channel.workspace = true
 parking_lot.workspace = true
-thiserror.workspace = true

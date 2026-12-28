@@ -18,9 +18,6 @@ use crate::queue::{Queue, RepeatMode};
 use crate::source::{AbortHandle, SourceError, StreamSource};
 use crate::{eq_bands_for_preset, phase_code, Snapshot};
 
-/// How much audio the pump keeps queued ahead of the callback. At 48 kHz this is ~2 s, which
-/// absorbs a segment download or a metadata hiccup without an underrun.
-const TARGET_QUEUE_FRAMES: usize = 96_000;
 /// Ring capacity: target queue plus a margin so a burst decode does not block on a full ring.
 const RING_FRAMES: usize = 147_456;
 /// How often the coordinator wakes to drain effects and refresh the snapshot position.
@@ -62,10 +59,22 @@ impl PlayerConfig {
 pub enum Command {
     /// Append a source to the queue and play it.
     EnqueueAndPlay(Arc<dyn StreamSource>),
+    /// Append a source to the queue and start playback at `start_ms`.
+    EnqueueAndPlayAt { source: Arc<dyn StreamSource>, start_ms: u64 },
     /// Append without starting playback.
     Enqueue(Arc<dyn StreamSource>),
     /// Insert after the current track and play it next.
     PlayNext(Arc<dyn StreamSource>),
+    /// Like [`Command::PlayNext`], but reports the exact queue index the entry landed on.
+    ///
+    /// The UI mirrors the queue in parallel; an auto-advance between reading the snapshot and
+    /// the coordinator processing the insert would otherwise make the mirror diverge.
+    PlayNextSync {
+        source: Arc<dyn StreamSource>,
+        reply: std::sync::mpsc::SyncSender<usize>,
+    },
+    /// Replace the queue with a playback context and start at `start`.
+    PlayContext { sources: Vec<Arc<dyn StreamSource>>, start: usize },
 
     /// Play the queue entry at `index`.
     PlayIndex(usize),
@@ -86,6 +95,8 @@ pub enum Command {
     SetVolume(f32),
     /// Enable or bypass the 10-band EQ.
     SetEqEnabled(bool),
+    /// EQ input gain; bypass preserves the chosen gain without applying it.
+    SetEqPreamp(f32),
     /// Set one band gain in dB.
     SetEqBand { index: usize, gain_db: f32 },
     /// Load a named preset.
@@ -95,6 +106,12 @@ pub enum Command {
 
     /// Queue mutations that do not start playback.
     RemoveAt(usize),
+    /// Validate the requested catalog identity and return the authoritative post-operation view.
+    RemoveChecked {
+        index: usize,
+        expected_track_id: u64,
+        reply: std::sync::mpsc::SyncSender<QueueRemoval>,
+    },
     /// Move a queue entry, `from` -> `to`.
     MoveEntry { from: usize, to: usize },
     /// Clear the queue and stop.
@@ -106,6 +123,8 @@ pub enum Command {
 
     /// Switch output device (`None` = default). Playback resumes at the saved position.
     SetDevice(Option<String>),
+    /// Skip unavailable/protected entries without bypassing access restrictions.
+    SetAutoSkipUnavailable(bool),
     /// Ask for the current device list; the result arrives as [`PlayerEventOut::Devices`].
     ListDevices,
 
@@ -128,7 +147,15 @@ pub enum PlayerEventOut {
     Devices(Vec<DeviceInfo>),
 }
 
+#[derive(Debug)]
+pub struct QueueRemoval {
+    pub removed: bool,
+    pub track_ids: Vec<u64>,
+    pub current: Option<usize>,
+}
+
 /// Handle held by the UI.
+#[derive(Clone)]
 pub struct PlayerHandle {
     cmd_tx: Sender<Command>,
     snapshot: Arc<Snapshot>,
@@ -147,8 +174,36 @@ impl PlayerHandle {
         self.send(Command::EnqueueAndPlay(source));
     }
 
+    pub fn enqueue_and_play_at(&self, source: Arc<dyn StreamSource>, start_ms: u64) {
+        self.send(Command::EnqueueAndPlayAt { source, start_ms });
+    }
+
     pub fn enqueue(&self, source: Arc<dyn StreamSource>) {
         self.send(Command::Enqueue(source));
+    }
+
+    pub fn play_next(&self, source: Arc<dyn StreamSource>) {
+        self.send(Command::PlayNext(source));
+    }
+
+    /// Insert after the current track and wait for the index the coordinator actually chose.
+    /// Returns `None` when the coordinator is gone or does not answer in time.
+    pub fn play_next_sync(&self, source: Arc<dyn StreamSource>) -> Option<usize> {
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        self.send(Command::PlayNextSync { source, reply });
+        rx.recv_timeout(std::time::Duration::from_millis(500)).ok()
+    }
+
+    /// Atomically validate and remove a mirrored entry. A stale request never removes a
+    /// different track. Wait for the actual result rather than timing out a queued mutation.
+    pub fn remove_at_sync(&self, index: usize, expected_track_id: u64) -> Option<QueueRemoval> {
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        self.cmd_tx.send(Command::RemoveChecked { index, expected_track_id, reply }).ok()?;
+        rx.recv().ok()
+    }
+
+    pub fn play_context(&self, sources: Vec<Arc<dyn StreamSource>>, start: usize) {
+        self.send(Command::PlayContext { sources, start });
     }
 
     pub fn play_index(&self, index: usize) {
@@ -327,10 +382,19 @@ struct Coordinator {
     queue: Queue,
     current_gen: Option<Generation>,
     current_abort: Option<AbortHandle>,
+    /// Generation whose pump reached EOF; playback advances once the ring has drained.
+    pending_eof: Option<Generation>,
+    /// Consecutive unplayable-track skips since the last successful open (fuse at 3).
+    consecutive_failures: u32,
+    auto_skip_unavailable: bool,
+    eq_preamp_db: f32,
     pump_rx: Receiver<PumpDone>,
     pump_tx: Sender<PumpDone>,
     devices: Vec<DeviceInfo>,
     position_ms: u64,
+    /// True once the pump has set the audio clock for the current generation. Until then the
+    /// requested position must not be overwritten with the stale clock of the previous track.
+    clock_live: bool,
     last_tick: Instant,
 }
 
@@ -361,10 +425,15 @@ impl Coordinator {
             queue: Queue::new(),
             current_gen: None,
             current_abort: None,
+            pending_eof: None,
+            consecutive_failures: 0,
+            auto_skip_unavailable: true,
+            eq_preamp_db: 0.0,
             pump_rx,
             pump_tx,
             devices,
             position_ms: 0,
+            clock_live: false,
             last_tick: Instant::now(),
         }
     }
@@ -399,6 +468,9 @@ impl Coordinator {
             while let Ok(done) = self.pump_rx.try_recv() {
                 self.on_pump_done(done);
             }
+
+            // 3b. Advance past EOF only once the buffered tail has actually played out.
+            self.maybe_finish_eof();
 
             // 4. Audio host events (device open/lost).
             self.drain_host_events();
@@ -435,7 +507,13 @@ impl Coordinator {
                 self.queue.push(source);
                 self.publish_queue();
                 let index = self.queue.len() - 1;
-                self.start_index(index, 0);
+                self.start_manual(index, 0);
+            }
+            Command::EnqueueAndPlayAt { source, start_ms } => {
+                self.queue.push(source);
+                self.publish_queue();
+                let index = self.queue.len() - 1;
+                self.start_manual(index, start_ms);
             }
             Command::Enqueue(source) => {
                 self.queue.push(source);
@@ -445,31 +523,63 @@ impl Coordinator {
                 self.queue.insert_next(source);
                 self.publish_queue();
             }
+            Command::PlayNextSync { source, reply } => {
+                let at = self.queue.insert_next(source);
+                self.publish_queue();
+                if let Some(index) = self.queue.index_of_track(TrackId(at)) {
+                    let _ = reply.try_send(index);
+                }
+            }
+            Command::PlayContext { sources, start } => {
+                let picked = self.queue.play_context(sources, start);
+                self.publish_queue();
+                match picked {
+                    Some(index) => self.start_manual(index, 0),
+                    None => {
+                        self.cancel_pump();
+                        self.dispatch(PlayerEvent::Stop);
+                        self.audio.ring.advance_epoch();
+                        self.audio.params.set_playing(false);
+                        self.snapshot.set_playing(false);
+                        self.snapshot.set_current(None);
+                        self.snapshot.set_next(None);
+                        self.position_ms = 0;
+                        self.snapshot.set_position(0);
+                        self.clock_live = false;
+                        if !self.queue.is_empty() {
+                            self.fail_ui("queue entry does not exist", false);
+                        }
+                    }
+                }
+            }
             Command::PlayIndex(index) => {
                 if index < self.queue.len() {
-                    self.start_index(index, 0);
+                    self.start_manual(index, 0);
                 } else {
                     self.fail_ui("queue entry does not exist", false);
                 }
             }
             Command::PlayTrack(id) => match self.queue.index_of_track(id) {
-                Some(index) => self.start_index(index, 0),
+                Some(index) => self.start_manual(index, 0),
                 None => self.fail_ui("track is no longer in the queue", false),
             },
             Command::TogglePause => self.dispatch(PlayerEvent::TogglePause),
             Command::Seek(ms) => {
-                let ms = ms.min(self.current_duration());
+                let duration = self.current_duration();
+                let ms = if duration > 0 { ms.min(duration) } else { ms };
                 self.position_ms = ms;
+                self.snapshot.set_position(ms);
+                self.clock_live = false;
                 self.dispatch(PlayerEvent::Seek { target_ms: ms });
             }
             Command::Next => {
                 if let Some(index) = self.queue.advance(false) {
-                    self.start_index(index, 0);
+                    self.start_manual(index, 0);
                 }
             }
             Command::Previous => {
                 if let Some(index) = self.queue.retreat() {
-                    self.start_index(index, 0);
+                    self.start_manual(index, 0);
                 }
             }
             Command::Stop => {
@@ -479,15 +589,24 @@ impl Coordinator {
                 self.audio.params.set_playing(false);
                 self.snapshot.set_playing(false);
                 self.snapshot.set_current(None);
+                self.snapshot.set_next(None);
                 self.position_ms = 0;
                 self.snapshot.set_position(0);
+                self.clock_live = false;
             }
             Command::SetVolume(v) => {
                 let v = v.clamp(0.0, 2.0);
                 self.audio.params.set_volume(v);
                 self.snapshot.set_volume(v);
             }
+            Command::SetEqPreamp(db) => {
+                if db.is_finite() {
+                    self.eq_preamp_db = db.clamp(-12.0, 12.0);
+                    if self.audio.params.snapshot().eq_enabled { self.audio.params.set_preamp_db(self.eq_preamp_db); }
+                }
+            }
             Command::SetEqEnabled(on) => {
+                self.audio.params.set_preamp_db(if on { self.eq_preamp_db } else { 0.0 });
                 self.audio.params.set_eq_enabled(on);
                 self.publish_eq();
             }
@@ -523,21 +642,23 @@ impl Coordinator {
                 self.publish_eq();
             }
             Command::RemoveAt(index) => {
-                let was_current = self.queue.current_index() == Some(index);
-                self.queue.remove(index);
-                self.publish_queue();
-                if was_current {
-                    self.cancel_pump();
-                    self.dispatch(PlayerEvent::Stop);
-                    self.audio.ring.advance_epoch();
-                    self.audio.params.set_playing(false);
-                    self.snapshot.set_playing(false);
-                    self.snapshot.set_current(None);
-                    self.position_ms = 0;
+                self.remove_queue_entry(index);
+            }
+            Command::RemoveChecked { index, expected_track_id, reply } => {
+                let matches = self.queue.get(index)
+                    .is_some_and(|source| source.catalog_track_id() == expected_track_id);
+                if matches {
+                    self.remove_queue_entry(index);
                 }
+                let _ = reply.try_send(QueueRemoval {
+                    removed: matches,
+                    track_ids: self.queue.catalog_track_ids(),
+                    current: self.queue.current_index(),
+                });
             }
             Command::MoveEntry { from, to } => {
                 self.queue.move_item(from, to);
+                self.snapshot.set_current(self.queue.current_index());
                 self.publish_queue();
             }
             Command::ClearQueue => {
@@ -546,18 +667,24 @@ impl Coordinator {
                 self.queue.clear();
                 self.audio.ring.advance_epoch();
                 self.audio.params.set_playing(false);
+                self.snapshot.set_playing(false);
                 self.snapshot.set_current(None);
-                self.snapshot.set_queue(Vec::new());
+                self.position_ms = 0;
+                self.snapshot.set_position(0);
+                self.clock_live = false;
                 self.publish_queue();
             }
             Command::SetShuffle(on) => {
                 self.queue.set_shuffle(on);
                 self.snapshot.set_shuffle(on);
+                self.snapshot.set_next(self.queue.peek_next(true));
             }
             Command::SetRepeat(mode) => {
                 self.queue.set_repeat(mode);
                 self.snapshot.set_repeat(mode);
+                self.snapshot.set_next(self.queue.peek_next(true));
             }
+            Command::SetAutoSkipUnavailable(on) => self.auto_skip_unavailable = on,
             Command::SetDevice(id) => {
                 if let Some(host) = &self.host {
                     host.send(HostCommand::Open { device_id: id });
@@ -576,6 +703,12 @@ impl Coordinator {
         self.snapshot.read().duration_ms
     }
 
+    /// Start queue entry `index` because the user asked for it: also clears the auto-skip fuse.
+    fn start_manual(&mut self, index: usize, start_ms: u64) {
+        self.consecutive_failures = 0;
+        self.start_index(index, start_ms);
+    }
+
     /// Start playing queue entry `index` at `start_ms`.
     fn start_index(&mut self, index: usize, start_ms: u64) {
         let Some(track) = self.queue.track_id_at(index) else {
@@ -587,17 +720,16 @@ impl Coordinator {
         };
         self.queue.set_current(Some(index));
         self.snapshot.set_current(Some(index));
+        self.snapshot.set_next(self.queue.peek_next(true));
         self.snapshot.set_error(None);
+        self.snapshot.set_duration(source.duration_ms());
         self.position_ms = start_ms;
         self.snapshot.set_position(start_ms);
+        self.clock_live = false;
 
-        let next = if index + 1 < self.queue.len() {
-            self.queue.track_id_at(index + 1)
-        } else {
-            None
-        };
+        let next = self.queue.peek_next(true).and_then(|i| self.queue.track_id_at(i));
 
-        let fx = self.fsm.handle(PlayerEvent::Play { track, next });
+        let fx = self.fsm.handle(PlayerEvent::Play { track, next, target_ms: start_ms });
         self.execute_with_source(fx, source);
         let _ = self.events.send(PlayerEventOut::TrackStarted { index });
     }
@@ -694,9 +826,14 @@ impl Coordinator {
     ) {
         self.cancel_pump();
         self.audio.ring.advance_epoch();
-        self.audio.params.set_playing(true);
-        self.snapshot.set_playing(true);
+        // A paused user intent survives buffering: the first frames may arrive while paused, but
+        // they must stay silent until the user explicitly resumes.
+        let playing = self.fsm.desired_playing();
+        self.audio.params.set_playing(playing);
+        self.snapshot.set_playing(playing);
         self.position_ms = target_ms;
+        self.snapshot.set_position(target_ms);
+        self.clock_live = false;
 
         let abort = AbortHandle::new();
         self.current_abort = Some(abort.clone());
@@ -721,6 +858,7 @@ impl Coordinator {
             abort.abort();
         }
         self.current_gen = None;
+        self.pending_eof = None;
     }
 
     fn on_pump_done(&mut self, done: PumpDone) {
@@ -729,29 +867,25 @@ impl Coordinator {
                 if self.current_gen != Some(gen) {
                     return;
                 }
+                self.consecutive_failures = 0;
                 // A container that declares nothing (fragmented MP4, live HLS) leaves this at 0;
                 // the UI then falls back to the source metadata it already has.
                 if duration_ms > 0 {
                     self.snapshot.set_duration(duration_ms);
                 }
+                self.clock_live = true;
+                // This is the coordinator's "decoder started" signal: it moves the FSM out of
+                // Starting (Playing, or Paused + PauseAudio when the user paused while loading).
+                self.dispatch(PlayerEvent::AudioStarted { gen });
             }
             PumpDone::Eof { gen } => {
                 if self.current_gen != Some(gen) {
                     return;
                 }
+                // Defer the end-of-track transition until the ring has drained so the last
+                // buffered seconds are actually heard before the next track starts.
                 self.current_gen = None;
-                self.dispatch(PlayerEvent::TrackEnded { gen });
-                match self.queue.advance(true) {
-                    Some(index) => self.start_index(index, 0),
-                    None => {
-                        // End of queue and repeat is off.
-                        self.queue.set_current(None);
-                        self.snapshot.set_current(None);
-                        self.snapshot.set_playing(false);
-                        self.audio.params.set_playing(false);
-                        self.position_ms = 0;
-                    }
-                }
+                self.pending_eof = Some(gen);
             }
             PumpDone::Failed { gen, error } => {
                 if self.current_gen != Some(gen) {
@@ -764,10 +898,73 @@ impl Coordinator {
                 let failure = crate::source_failure(&error);
                 let retryable = error.is_retryable();
                 let message = failure.to_string();
-                self.dispatch(PlayerEvent::StreamFailed { gen, failure, retryable });
+                let was_desired = self.fsm.desired_playing();
+                self.clock_live = false;
+                self.dispatch(PlayerEvent::StreamFailed { gen, failure: failure.clone(), retryable });
                 self.snapshot.set_playing(false);
                 self.audio.params.set_playing(false);
                 self.fail_ui(message, retryable);
+
+                if self.auto_skip_unavailable && matches!(failure, crate::Failure::DrmProtected | crate::Failure::Unavailable) {
+                    self.consecutive_failures += 1;
+                    if self.consecutive_failures < 3 {
+                        match self.queue.advance(true) {
+                            Some(index) => {
+                                self.start_index(index, 0);
+                                if !was_desired {
+                                    // The user paused while loading; don't auto-start the skip.
+                                    self.dispatch(PlayerEvent::Pause);
+                                }
+                            }
+                            None => {
+                                self.dispatch(PlayerEvent::Stop);
+                                self.queue.set_current(None);
+                                self.snapshot.set_current(None);
+                                self.position_ms = 0;
+                                self.snapshot.set_position(0);
+                            }
+                        }
+                    } else {
+                        // Fuse: three unplayable tracks in a row stop the auto-skip.
+                        self.dispatch(PlayerEvent::Stop);
+                        self.queue.set_current(None);
+                        self.snapshot.set_current(None);
+                        self.snapshot.set_next(None);
+                        self.position_ms = 0;
+                        self.snapshot.set_position(0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Complete a deferred end-of-track once nothing is left in the ring.
+    fn maybe_finish_eof(&mut self) {
+        let Some(gen) = self.pending_eof else {
+            return;
+        };
+        if self.current_gen == Some(gen) {
+            return;
+        }
+        if !self.audio.ring.is_empty() {
+            return;
+        }
+        if !self.fsm.desired_playing() {
+            // Paused: keep the advanced track pending until the user resumes.
+            return;
+        }
+        self.pending_eof = None;
+        self.dispatch(PlayerEvent::TrackEnded { gen });
+        match self.queue.advance(true) {
+            Some(index) => self.start_index(index, 0),
+            None => {
+                // End of queue and repeat is off.
+                self.dispatch(PlayerEvent::Stop);
+                self.queue.set_current(None);
+                self.snapshot.set_current(None);
+                self.snapshot.set_next(None);
+                self.position_ms = 0;
+                self.snapshot.set_position(0);
             }
         }
     }
@@ -778,8 +975,32 @@ impl Coordinator {
         let _ = self.events.send(PlayerEventOut::Failed { message, retryable });
     }
 
+    fn remove_queue_entry(&mut self, index: usize) {
+        let was_current = self.queue.current_index() == Some(index);
+        if self.queue.remove(index).is_none() {
+            return;
+        }
+        if was_current {
+            self.cancel_pump();
+            self.dispatch(PlayerEvent::Stop);
+            self.audio.ring.advance_epoch();
+            self.audio.params.set_playing(false);
+            self.snapshot.set_playing(false);
+            // Removing the playing item stops playback: do not leave a selected successor
+            // in the queue while the transport snapshot reports an idle cursor.
+            self.queue.set_current(None);
+            self.snapshot.set_duration(0);
+            self.position_ms = 0;
+            self.snapshot.set_position(0);
+            self.clock_live = false;
+        }
+        self.snapshot.set_current(self.queue.current_index());
+        self.publish_queue();
+    }
+
     fn publish_queue(&mut self) {
-        self.snapshot.set_queue(self.queue.labels());
+        self.snapshot.set_queue(self.queue.len());
+        self.snapshot.set_next(self.queue.peek_next(true));
         self.snapshot.set_shuffle(self.queue.shuffle());
         self.snapshot.set_repeat(self.queue.repeat());
         let _ = self.events.send(PlayerEventOut::QueueChanged);
@@ -807,6 +1028,7 @@ impl Coordinator {
         }
         self.host = Some(host);
         if let Some(error) = open_failed {
+            self.snapshot.set_device(None);
             self.fail_ui(error, true);
         }
         if let Some(status) = opened {
@@ -818,6 +1040,10 @@ impl Coordinator {
             self.dispatch(PlayerEvent::DeviceRebound);
         }
         if let Some(error) = lost {
+            // An output that has genuinely disappeared must not remain listed as active.
+            if !self.audio.is_open() {
+                self.snapshot.set_device(None);
+            }
             let position = self.position_ms;
             self.dispatch(PlayerEvent::DeviceLost {
                 cause: RebindCause::DeviceLost,
@@ -828,6 +1054,9 @@ impl Coordinator {
     }
 
     fn check_underrun(&mut self) {
+        if self.pending_eof.is_some() {
+            return;
+        }
         let playing = self.audio.params.is_playing();
         let starving = self.audio.is_starving();
         if !playing {
@@ -848,11 +1077,13 @@ impl Coordinator {
             return;
         }
         self.last_tick = Instant::now();
-        let pos = self.audio.position_ms();
-        self.position_ms = pos;
-        self.snapshot.set_position(pos);
+        if self.clock_live {
+            let pos = self.audio.position_ms();
+            self.position_ms = pos;
+            self.snapshot.set_position(pos);
+        }
         self.snapshot.set_phase(phase_code(self.fsm.phase()));
-        self.snapshot.set_playing(self.fsm.desired_playing());
+        self.snapshot.set_playing(self.audio.params.is_playing());
     }
 }
 
@@ -870,9 +1101,9 @@ fn run_pump(audio: Arc<SharedAudio>, job: PumpJob) {
 
     let outcome = match job.source.open_at(job.start_ms, &job.abort) {
         Ok(opened) => {
-            if opened.duration_ms > 0 {
-                audio.set_position_ms(job.start_ms);
-            }
+            // Anchor the playback clock at the requested position even when the container cannot
+            // report a duration (fragmented MP4 / live HLS).
+            audio.set_position_ms(job.start_ms);
             let _ = job.on_done.send(PumpDone::Opened {
                 gen: job.gen,
                 duration_ms: opened.duration_ms,
@@ -897,17 +1128,6 @@ fn run_pump(audio: Arc<SharedAudio>, job: PumpJob) {
     let _ = job.on_done.send(msg);
 }
 
-/// Helper so `duration_ms` can be probed without an `Option<u64>` dance at the call site.
-trait DurationHint {
-    fn is_zero_hint(&self) -> bool;
-}
-
-impl DurationHint for u64 {
-    fn is_zero_hint(&self) -> bool {
-        *self == 0
-    }
-}
-
 /// Pull frames out of the decoder and push them into the ring.
 fn pump_stream(
     audio: &Arc<SharedAudio>,
@@ -916,7 +1136,7 @@ fn pump_stream(
 ) -> Result<(), SourceError> {
     let mut decoder = rc_audio::StreamDecoder::open(opened.source, opened.extension_hint.as_deref())
         .map_err(|e| SourceError::Transient(e.to_string()))?;
-    let source_rate = decoder.sample_rate().max(1);
+    let source_rate = decoder.sample_rate();
     let mut resampler = rc_audio::StereoResampler::new(source_rate, audio.sample_rate());
     let mut skip = opened.skip_frames;
     let mut out_buf: Vec<rc_audio::Frame> = Vec::with_capacity(4096);
@@ -926,15 +1146,16 @@ fn pump_stream(
         if job.abort.is_aborted() {
             return Err(SourceError::Aborted);
         }
-        if audio.sample_rate() != resampler.out_rate() {
-            resampler.reset(source_rate, audio.sample_rate());
-        }
-
-        let chunk = match decoder.next_chunk() {
+        let (packet_rate, chunk) = match decoder.next_chunk_with_rate() {
             Ok(Some(c)) => c,
             Ok(None) => return Ok(()),
             Err(e) => return Err(SourceError::Transient(e.to_string())),
         };
+
+        let output_rate = audio.sample_rate();
+        if packet_rate != resampler.in_rate() || output_rate != resampler.out_rate() {
+            resampler.reset(packet_rate, output_rate);
+        }
 
         // Drop the leading frames of a seek inside a segment's start.
         let mut frames: &[f32] = chunk;
@@ -948,7 +1169,10 @@ fn pump_stream(
         }
 
         out_buf.clear();
-        resampler.process_interleaved(frames, &mut out_buf);
+        const MAX_PUMP_FRAMES: usize = 1_048_576;
+        if !resampler.process_interleaved_bounded(frames, &mut out_buf, MAX_PUMP_FRAMES) {
+            return Err(SourceError::Transient("resampled packet exceeds frame limit".into()));
+        }
 
         for frame in &out_buf {
             // Back-pressure: wait for the ring to drain instead of spinning.
@@ -977,6 +1201,7 @@ mod tests {
     use crate::source::LocalFileSource;
     use std::io::Write;
     use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
 
     fn temp_wav(dir: &std::path::Path, name: &str, seconds: f32) -> PathBuf {
         let rate = 16_000u32;
@@ -1027,10 +1252,55 @@ mod tests {
         let handle = &player.handle();
         handle.enqueue_and_play(Arc::new(LocalFileSource::new(&path)));
 
-        let snap = wait_for(handle, |s| s.queue.len() == 1 && s.current == Some(0) && s.duration_ms > 0);
+        let snap = wait_for(handle, |s| s.queue_len == 1 && s.current == Some(0) && s.duration_ms > 0);
         assert_eq!(snap.current, Some(0));
-        assert_eq!(snap.queue.len(), 1);
+        assert_eq!(snap.queue_len, 1);
         assert!(snap.duration_ms > 0, "duration should be probed from the container");
+        player.shutdown();
+    }
+
+    #[test]
+    fn remove_before_current_and_double_remove_keep_snapshot_on_playing_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = temp_wav(dir.path(), "current.wav", 1.0);
+        let player = Player::start(PlayerConfig::headless()).unwrap();
+        let handle = player.handle();
+        let sources: Vec<Arc<dyn StreamSource>> = (0..4)
+            .map(|_| Arc::new(LocalFileSource::new(&wav)) as Arc<dyn StreamSource>).collect();
+        let ids: Vec<_> = sources.iter().map(|s| s.catalog_track_id()).collect();
+        handle.play_context(sources, 2);
+        wait_for(handle, |s| s.queue_len == 4 && s.current == Some(2));
+
+        handle.send(Command::RemoveAt(0));
+        wait_for(handle, |s| s.queue_len == 3 && s.current == Some(1));
+        handle.send(Command::RemoveAt(0));
+        wait_for(handle, |s| s.queue_len == 2 && s.current == Some(0));
+        let stale = handle.remove_at_sync(0, ids[0]).unwrap();
+        assert!(!stale.removed);
+        assert_eq!(stale.track_ids, ids[2..]);
+        assert_eq!(stale.current, Some(0));
+        let ok = handle.remove_at_sync(0, ids[2]).unwrap();
+        assert!(ok.removed);
+        assert_eq!(ok.track_ids, ids[3..]);
+        assert_eq!(ok.current, None);
+        assert_eq!(handle.snapshot().current, None);
+        player.shutdown();
+    }
+
+    #[test]
+    fn moving_entries_across_and_including_current_keeps_snapshot_in_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = temp_wav(dir.path(), "current.wav", 1.0);
+        let player = Player::start(PlayerConfig::headless()).unwrap();
+        let handle = player.handle();
+        let sources: Vec<Arc<dyn StreamSource>> = (0..4)
+            .map(|_| Arc::new(LocalFileSource::new(&wav)) as Arc<dyn StreamSource>).collect();
+        handle.play_context(sources, 2);
+        wait_for(handle, |s| s.current == Some(2));
+        for (from, to, want) in [(0, 3, 1), (3, 0, 2), (2, 0, 0)] {
+            handle.send(Command::MoveEntry { from, to });
+            wait_for(handle, |s| s.current == Some(want));
+        }
         player.shutdown();
     }
 
@@ -1046,16 +1316,16 @@ mod tests {
         handle.enqueue(Arc::new(LocalFileSource::new(&b)));
         handle.enqueue(Arc::new(LocalFileSource::new(&c)));
 
-        let snap = wait_for(handle, |s| s.queue.len() == 3);
-        assert_eq!(snap.queue, vec!["a.wav", "b.wav", "c.wav"]);
+        let snap = wait_for(handle, |s| s.queue_len == 3);
+        assert_eq!(snap.queue_len, 3);
 
         handle.send(Command::MoveEntry { from: 0, to: 2 });
-        let snap = wait_for(handle, |s| s.queue == vec!["b.wav", "c.wav", "a.wav"]);
-        assert_eq!(snap.queue[2], "a.wav");
+        let snap = wait_for(handle, |s| s.queue_len == 3);
+        assert_eq!(snap.queue_len, 3);
 
         handle.send(Command::RemoveAt(0));
-        let snap = wait_for(handle, |s| s.queue == vec!["c.wav", "a.wav"]);
-        assert_eq!(snap.queue.len(), 2);
+        let snap = wait_for(handle, |s| s.queue_len == 2);
+        assert_eq!(snap.queue_len, 2);
 
         handle.send(Command::SetShuffle(true));
         handle.send(Command::SetRepeat(RepeatMode::All));
@@ -1063,8 +1333,217 @@ mod tests {
         assert!(snap.shuffle);
 
         handle.send(Command::ClearQueue);
-        let snap = wait_for(handle, |s| s.queue.is_empty());
-        assert!(snap.queue.is_empty());
+        let snap = wait_for(handle, |s| s.queue_len == 0);
+        assert_eq!(snap.queue_len, 0);
+        player.shutdown();
+    }
+
+    /// Pop buffered frames so a headless player reaches EOF, then wait for `pred`.
+    fn drain_until(
+        handle: &PlayerHandle,
+        player: &Player,
+        pred: impl Fn(&crate::PlayerSnapshot) -> bool,
+    ) -> crate::PlayerSnapshot {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            while player.audio().ring.pop().is_some() {}
+            let snap = handle.snapshot();
+            if pred(&snap) {
+                return snap;
+            }
+            assert!(Instant::now() < deadline, "timed out draining; last snapshot: {snap:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn play_context_starts_at_selected_index_and_auto_advances_after_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = temp_wav(dir.path(), "a.wav", 0.25);
+        let b = temp_wav(dir.path(), "b.wav", 0.30);
+        let c = temp_wav(dir.path(), "c.wav", 0.40);
+        let player = Player::start(PlayerConfig::headless()).unwrap();
+        let handle = &player.handle();
+        handle.play_context(
+            vec![
+                Arc::new(LocalFileSource::new(&a)),
+                Arc::new(LocalFileSource::new(&b)),
+                Arc::new(LocalFileSource::new(&c)),
+            ],
+            1,
+        );
+        let snap = wait_for(handle, |s| {
+            s.queue_len == 3 && s.current == Some(1) && (s.duration_ms as i64 - 300).abs() < 30
+        });
+        assert_eq!(snap.current, Some(1), "selected index must start first");
+
+        // Draining the buffered audio of index 1 must auto-advance to index 2, then stop at
+        // the end of the queue with Repeat::Off.
+        let snap = drain_until(handle, &player, |s| {
+            s.current.is_none() && !s.playing && (s.duration_ms as i64 - 400).abs() < 30
+        });
+        assert_eq!(snap.queue_len, 3);
+        let mut started = Vec::new();
+        while let Some(evt) = handle.try_recv() {
+            if let PlayerEventOut::TrackStarted { index } = evt {
+                started.push(index);
+            }
+        }
+        assert_eq!(started, vec![1, 2], "selected track then auto-advanced next");
+        player.shutdown();
+    }
+
+    #[test]
+    fn enqueue_and_play_next_do_not_interrupt_current_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = temp_wav(dir.path(), "a.wav", 0.25);
+        let b = temp_wav(dir.path(), "b.wav", 0.80);
+        let c = temp_wav(dir.path(), "c.wav", 0.50);
+        let player = Player::start(PlayerConfig::headless()).unwrap();
+        let handle = &player.handle();
+        handle.enqueue_and_play(Arc::new(LocalFileSource::new(&a)));
+        wait_for(handle, |s| s.current == Some(0) && (s.duration_ms as i64 - 250).abs() < 30);
+
+        handle.enqueue(Arc::new(LocalFileSource::new(&b)));
+        let inserted = handle.play_next_sync(Arc::new(LocalFileSource::new(&c)));
+        assert_eq!(inserted, Some(1), "coordinator must report the actual insertion index");
+        let snap = wait_for(handle, |s| s.queue_len == 3);
+        std::thread::sleep(Duration::from_millis(80));
+        let snap_after = handle.snapshot();
+        assert_eq!(snap_after.current, Some(0), "queue edits must not reset the current track");
+        assert!(snap_after.playing);
+        assert!((snap_after.duration_ms as i64 - 250).abs() < 30);
+        assert_eq!(snap.queue_len, 3);
+
+        // Play-next inserted c at index 1, so Next must pick c's duration (500 ms).
+        handle.next();
+        wait_for(handle, |s| {
+            s.current == Some(1) && (s.duration_ms as i64 - 500).abs() < 30
+        });
+        player.shutdown();
+    }
+
+    #[test]
+    fn unavailable_tracks_auto_skip_and_fuse_after_three_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = temp_wav(dir.path(), "ok.wav", 0.25);
+        let player = Player::start(PlayerConfig::headless()).unwrap();
+        let handle = &player.handle();
+        handle.play_context(
+            vec![
+                Arc::new(crate::UnavailableSource::new("one", "go+", 1000)),
+                Arc::new(crate::UnavailableSource::new("two", "drm-protected", 1000)),
+                Arc::new(crate::UnavailableSource::new("three", "go+", 1000)),
+                Arc::new(LocalFileSource::new(&ok)),
+            ],
+            0,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut failed = 0usize;
+        let mut started = Vec::new();
+        while Instant::now() < deadline && failed < 3 {
+            if let Some(evt) = handle.recv_timeout(Duration::from_millis(50)) {
+                match evt {
+                    PlayerEventOut::Failed { .. } => failed += 1,
+                    PlayerEventOut::TrackStarted { index } => started.push(index),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(failed, 3, "three unplayable tracks should each emit Failed");
+        std::thread::sleep(Duration::from_millis(120));
+        while let Some(evt) = handle.try_recv() {
+            if let PlayerEventOut::TrackStarted { index } = evt {
+                started.push(index);
+            }
+        }
+        assert_eq!(started, vec![0, 1, 2], "fuse must stop before starting the fourth track");
+        let snap = handle.snapshot();
+        assert_eq!(snap.current, None);
+        assert!(!snap.playing);
+        assert!(snap.error.is_some());
+        player.shutdown();
+    }
+
+    #[test]
+    fn disabled_auto_skip_leaves_failed_entry_selected() {
+        let player = Player::start(PlayerConfig::headless()).unwrap();
+        let handle = player.handle();
+        handle.send(Command::SetAutoSkipUnavailable(false));
+        handle.play_context(vec![
+            Arc::new(crate::UnavailableSource::new("one", "drm-protected", 1000)),
+            Arc::new(crate::UnavailableSource::new("two", "unavailable", 1000)),
+        ], 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut failed = false;
+        while Instant::now() < deadline {
+            if matches!(handle.recv_timeout(Duration::from_millis(100)), Some(PlayerEventOut::Failed { .. })) {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed);
+        assert_eq!(handle.snapshot().current, Some(0));
+        assert!(!handle.snapshot().playing);
+        player.shutdown();
+    }
+
+    #[test]
+    fn live_callback_eq_rms_60hz_and_8khz() {
+        const RATE: u32 = 48_000;
+        let player = Player::start(PlayerConfig::headless()).unwrap();
+        let handle = player.handle();
+        let audio = player.audio();
+        let mut render = rc_audio::output::output_renderer::<f32>(audio.clone(), 2, RATE);
+        let wait = |predicate: &dyn Fn(rc_audio::ParamsSnapshot) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !predicate(audio.params.snapshot()) {
+                assert!(Instant::now() < deadline, "DSP command did not arrive");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        audio.params.set_playing(true);
+        let mut measure = || {
+            let mut power = [0.0_f64; 2];
+            let epoch = audio.ring.epoch();
+            let mut pcm = [0.0_f32; 960];
+            for block in 0..100 {
+                for i in 0..480 {
+                    let phase = std::f64::consts::TAU * (block * 480 + i) as f64 / f64::from(RATE);
+                    assert!(audio.ring.push((0.02 * (phase * 60.).sin()) as f32, (0.02 * (phase * 8000.).sin()) as f32, epoch));
+                }
+                render(&mut pcm);
+                if block >= 50 {
+                    for pair in pcm.as_chunks::<2>().0 {
+                        for ch in 0..2 { power[ch] += f64::from(pair[ch]).powi(2); }
+                    }
+                }
+            }
+            power.map(|p| (p / 24_000.).sqrt())
+        };
+        handle.set_eq_enabled(false);
+        handle.set_eq_preset("flat");
+        handle.set_eq_band(1, 12.);
+        wait(&|s| !s.eq_enabled && s.gains[1] == 12.);
+        let off = measure();
+        assert!(off.iter().all(|x| *x > 0.005), "callback did not emit signal");
+        handle.set_eq_enabled(true);
+        wait(&|s| s.eq_enabled);
+        let on = measure();
+        let db = |a: f64, b: f64| 20. * (a / b).log10();
+        let (low, high) = (db(on[0], off[0]), db(on[1], off[1]));
+        println!("62 Hz band +12 dB, RMS delta 60 Hz: {low:.4} dB; 8 kHz: {high:.4} dB");
+        assert!((10.5..12.2).contains(&low) && high.abs() < 0.15);
+        handle.set_eq_preset("flat");
+        handle.send(Command::SetEqPreamp(6.));
+        wait(&|s| s.gains[1] == 0. && s.preamp_db == 6.);
+        let pre = measure();
+        for ch in 0..2 { assert!((db(pre[ch], off[ch]) - 6.).abs() < 0.12); }
+        handle.set_eq_enabled(false);
+        wait(&|s| !s.eq_enabled && s.preamp_db == 0.);
+        let bypass = measure();
+        assert!(db(bypass[0], off[0]).abs() < 0.1);
         player.shutdown();
     }
 
@@ -1152,6 +1631,280 @@ mod tests {
         // Only the final target survives; the player must still be in a live phase.
         let snap = wait_for(handle, |s| s.phase == "playing" || s.phase == "paused" || s.phase == "starting");
         assert!(snap.phase != "failed", "rapid seeks must not fail playback: {snap:?}");
+        player.shutdown();
+    }
+
+    /// Pop a bounded batch of ring frames between snapshot checks so tests never drain the next
+    /// track completely before observing its state.
+    fn drain_until_snapshot(
+        handle: &PlayerHandle,
+        player: &Player,
+        pred: impl Fn(&crate::PlayerSnapshot) -> bool,
+    ) -> crate::PlayerSnapshot {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            for _ in 0..1024 {
+                if player.audio().ring.pop().is_none() {
+                    break;
+                }
+            }
+            let snap = handle.snapshot();
+            if pred(&snap) {
+                return snap;
+            }
+            assert!(Instant::now() < deadline, "timed out; last snapshot: {snap:?}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[derive(Debug)]
+    struct BlockingSource {
+        id: u64,
+        inner: Arc<LocalFileSource>,
+        delay: Duration,
+        seen_abort: Arc<std::sync::Mutex<Option<AbortHandle>>>,
+    }
+
+    impl BlockingSource {
+        fn new(
+            inner: LocalFileSource,
+            delay: Duration,
+            seen_abort: Arc<std::sync::Mutex<Option<AbortHandle>>>,
+        ) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(10_000);
+            Self {
+                id: NEXT.fetch_add(1, Ordering::Relaxed),
+                inner: Arc::new(inner),
+                delay,
+                seen_abort,
+            }
+        }
+    }
+
+    impl crate::source::StreamSource for BlockingSource {
+        fn id(&self) -> u64 {
+            self.id
+        }
+
+        fn label(&self) -> String {
+            self.inner.label()
+        }
+
+        fn duration_ms(&self) -> u64 {
+            self.inner.duration_ms()
+        }
+
+        fn open_at(
+            &self,
+            start_ms: u64,
+            abort: &AbortHandle,
+        ) -> Result<crate::OpenedStream, SourceError> {
+            *self.seen_abort.lock().unwrap() = Some(abort.clone());
+            let deadline = Instant::now() + self.delay;
+            while Instant::now() < deadline {
+                if abort.is_aborted() {
+                    return Err(SourceError::Aborted);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if abort.is_aborted() {
+                return Err(SourceError::Aborted);
+            }
+            self.inner.open_at(start_ms, abort)
+        }
+    }
+
+    #[test]
+    fn seek_before_duration_known_is_not_clamped_to_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = temp_wav(dir.path(), "tone.wav", 3.0);
+        let player = Player::start(PlayerConfig::headless()).unwrap();
+        let handle = &player.handle();
+        handle.enqueue_and_play(Arc::new(LocalFileSource::new(&path)));
+        // Duration is still 0 until the pump opens the file; seeking must keep the target.
+        handle.seek_ms(1_500);
+        let snap = wait_for(handle, |s| {
+            (s.duration_ms as i64 - 3_000).abs() < 100 && s.phase == "playing"
+        });
+        assert!((1500..1700).contains(&snap.position_ms), "seek target lost: {snap:?}");
+        player.shutdown();
+    }
+
+    #[test]
+    fn seek_in_final_seconds_plays_remainder_then_advances_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = temp_wav(dir.path(), "first.wav", 3.0);
+        let second = temp_wav(dir.path(), "second.wav", 2.0);
+        let player = Player::start(PlayerConfig::headless()).unwrap();
+        let handle = &player.handle();
+        handle.play_context(
+            vec![
+                Arc::new(LocalFileSource::new(&first)),
+                Arc::new(LocalFileSource::new(&second)),
+            ],
+            0,
+        );
+        wait_for(handle, |s| {
+            s.current == Some(0) && s.phase == "playing" && (s.duration_ms as i64 - 3_000).abs() < 100
+        });
+        handle.seek_ms(2_500);
+        let snap = wait_for(handle, |s| {
+            s.current == Some(0) && s.phase == "playing" && s.position_ms >= 2_400
+        });
+        assert!(snap.position_ms < 2_800, "seek position: {snap:?}");
+
+        let advanced = drain_until_snapshot(handle, &player, |s| {
+            s.current == Some(1) && s.phase == "playing" && (s.duration_ms as i64 - 2_000).abs() < 100
+        });
+        assert_eq!(advanced.current, Some(1));
+        // The second track's pump must not be double-skipped by a stale EOF transition.
+        std::thread::sleep(Duration::from_millis(150));
+        let after = handle.snapshot();
+        assert_eq!(after.current, Some(1), "advanced more than once: {after:?}");
+        assert_eq!(after.phase, "playing");
+        let mut started = Vec::new();
+        while let Some(evt) = handle.try_recv() {
+            if let PlayerEventOut::TrackStarted { index } = evt {
+                started.push(index);
+            }
+        }
+        assert_eq!(started, vec![0, 1], "one auto-advance only");
+        player.shutdown();
+    }
+
+    #[test]
+    fn pause_during_buffering_stays_paused_when_segment_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = temp_wav(dir.path(), "tone.wav", 1.0);
+        let player = Player::start(PlayerConfig::headless()).unwrap();
+        let handle = &player.handle();
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        handle.enqueue_and_play(Arc::new(BlockingSource::new(
+            LocalFileSource::new(&path),
+            Duration::from_millis(150),
+            seen.clone(),
+        )));
+        wait_for(handle, |s| s.current == Some(0) && s.phase == "starting");
+        handle.toggle_pause();
+        // Wait for the delayed open to finish (AudioStarted) and decoded frames to reach the ring.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = handle.snapshot();
+            if snap.phase == "paused" && !player.audio().ring.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "segment never arrived; snapshot {snap:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let snap = handle.snapshot();
+        assert!(!snap.playing, "paused during buffering must stay paused: {snap:?}");
+        assert!(!player.audio().params.is_playing());
+        handle.toggle_pause();
+        let snap = wait_for(handle, |s| s.phase == "playing" && s.playing);
+        assert!(snap.playing);
+        player.shutdown();
+    }
+
+    #[test]
+    fn unplayable_fuse_resets_on_successful_playback() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = temp_wav(dir.path(), "ok.wav", 0.25);
+        let long = temp_wav(dir.path(), "long.wav", 2.0);
+        let player = Player::start(PlayerConfig::headless()).unwrap();
+        let handle = &player.handle();
+        handle.play_context(
+            vec![
+                Arc::new(crate::UnavailableSource::new("bad0", "go+", 1000)),
+                Arc::new(crate::UnavailableSource::new("bad1", "go+", 1000)),
+                Arc::new(LocalFileSource::new(&ok)),
+                Arc::new(crate::UnavailableSource::new("bad2", "go+", 1000)),
+                Arc::new(crate::UnavailableSource::new("bad3", "go+", 1000)),
+                Arc::new(LocalFileSource::new(&long)),
+            ],
+            0,
+        );
+        // bad0/bad1 then ok (resets the counter), then bad2/bad3 then long must still play.
+        let snap = drain_until_snapshot(handle, &player, |s| {
+            s.current == Some(5) && s.phase == "playing" && (s.duration_ms as i64 - 2_000).abs() < 100
+        });
+        assert_eq!(snap.current, Some(5));
+        player.shutdown();
+    }
+
+    #[test]
+    fn unplayable_fuse_resets_on_manual_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = temp_wav(dir.path(), "ok.wav", 1.0);
+        let player = Player::start(PlayerConfig::headless()).unwrap();
+        let handle = &player.handle();
+        handle.play_context(
+            vec![
+                Arc::new(crate::UnavailableSource::new("bad0", "go+", 1000)),
+                Arc::new(crate::UnavailableSource::new("bad1", "go+", 1000)),
+                Arc::new(crate::UnavailableSource::new("bad2", "go+", 1000)),
+                Arc::new(crate::UnavailableSource::new("bad3", "go+", 1000)),
+                Arc::new(LocalFileSource::new(&ok)),
+            ],
+            0,
+        );
+        let fused = wait_for(handle, |s| s.current.is_none() && s.error.is_some());
+        assert!(!fused.playing);
+        handle.play_index(3); // manual restart clears the fuse
+        let snap = wait_for(handle, |s| {
+            s.current == Some(4) && s.phase == "playing" && s.duration_ms > 900
+        });
+        assert_eq!(snap.current, Some(4));
+        player.shutdown();
+    }
+
+    #[test]
+    fn rapid_next_previous_aborts_previous_pumps() {
+        let dir = tempfile::tempdir().unwrap();
+        let wavs: Vec<_> = (0..5)
+            .map(|i| temp_wav(dir.path(), &format!("t{i}.wav"), 0.5))
+            .collect();
+        let cells: Vec<Arc<std::sync::Mutex<Option<AbortHandle>>>> =
+            (0..5).map(|_| Arc::new(std::sync::Mutex::new(None))).collect();
+        let sources: Vec<Arc<dyn StreamSource>> = (0..5)
+            .map(|i| {
+                Arc::new(BlockingSource::new(
+                    LocalFileSource::new(&wavs[i]),
+                    Duration::from_millis(80),
+                    cells[i].clone(),
+                )) as Arc<dyn StreamSource>
+            })
+            .collect();
+        let player = Player::start(PlayerConfig::headless()).unwrap();
+        let handle = &player.handle();
+        handle.play_context(sources, 0);
+        for _ in 0..4 {
+            handle.next();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if cells.iter().all(|c| c.lock().unwrap().is_some()) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "pumps never reached open_at");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for (i, cell) in cells.iter().enumerate().take(4) {
+            let handle = cell.lock().unwrap().clone().expect("abort handle");
+            assert!(handle.is_aborted(), "pump {i} was not aborted");
+        }
+        assert!(
+            !cells[4].lock().unwrap().as_ref().unwrap().is_aborted(),
+            "latest pump must stay alive"
+        );
+        let snap = wait_for(handle, |s| {
+            s.current == Some(4) && s.phase == "playing" && s.playing
+        });
+        assert_eq!(snap.current, Some(4));
+
+        // Prev also cancels the running pump and starts index 3 cleanly.
+        handle.previous();
+        let snap = wait_for(handle, |s| s.current == Some(3) && s.phase == "playing" && s.playing);
+        assert_eq!(snap.current, Some(3));
         player.shutdown();
     }
 }

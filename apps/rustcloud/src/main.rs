@@ -601,13 +601,13 @@ impl RustcloudApp {
         ui.horizontal(|ui| {
             ui.heading("Очередь");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !snap.queue.is_empty() && ui.small_button("очистить").clicked() {
+                if snap.queue_len > 0 && ui.small_button("очистить").clicked() {
                     self.handle().send(Command::ClearQueue);
                 }
             });
         });
 
-        if snap.queue.is_empty() {
+        if snap.queue_len == 0 {
             ui.label(RichText::new("Пусто").weak());
             return;
         }
@@ -619,7 +619,8 @@ impl RustcloudApp {
             .max_height(200.0)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for (idx, label) in snap.queue.iter().enumerate() {
+                for idx in 0..snap.queue_len {
+                    let label = format!("Трек {}", idx + 1);
                     let current = snap.current == Some(idx);
                     ui.horizontal(|ui| {
                         if ui.small_button("✕").on_hover_text("Убрать").clicked() {
@@ -902,8 +903,7 @@ impl RustcloudApp {
         ui.horizontal(|ui| {
             let now = snap
                 .current
-                .and_then(|i| snap.queue.get(i))
-                .cloned()
+                .map(|i| format!("Трек {}", i + 1))
                 .unwrap_or_default();
             if now.is_empty() {
                 ui.label(RichText::new("Ничего не играет").weak());
