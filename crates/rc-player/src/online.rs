@@ -237,6 +237,10 @@ impl fmt::Debug for SoundCloudStreamSource {
 }
 
 impl StreamSource for SoundCloudStreamSource {
+    fn catalog_track_id(&self) -> u64 {
+        self.track_id.0
+    }
+
     fn id(&self) -> u64 {
         self.id
     }

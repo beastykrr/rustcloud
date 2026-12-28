@@ -145,6 +145,7 @@ fn restore(app: &tauri::AppHandle) -> tauri::Result<()> {
     let state = app.state::<AppState>();
     let geometry = *state.tray.geometry.lock();
     let window = tauri::WebviewWindowBuilder::from_config(app, cfg)?
+        .on_navigation(crate::allow_app_navigation)
         .visible(false)
         .build()?;
     if let Some(g) = geometry {

@@ -133,6 +133,9 @@ impl Default for ThemeTuning {
 
 pub fn parse_hex(hex: &str) -> Option<egui::Color32> {
     let s = hex.trim().trim_start_matches('#');
+    if !s.is_ascii() {
+        return None;
+    }
     let (r, g, b, a) = match s.len() {
         6 => (
             u8::from_str_radix(&s[0..2], 16).ok()?,
@@ -658,6 +661,7 @@ mod tests {
 
     #[test]
     fn hex_parsing_and_serialization() {
+        assert!(parse_hex("a\u{20ac}bb").is_none());
         assert_eq!(parse_hex("#FF5500"), Some(egui::Color32::from_rgb(255, 85, 0)));
         assert_eq!(parse_hex("ff5500"), Some(egui::Color32::from_rgb(255, 85, 0)));
         assert_eq!(parse_hex("#FF550080").map(|c| c.a()), Some(128));

@@ -50,6 +50,15 @@ impl std::error::Error for DecodeError {}
 /// Maximum consecutive packet decode errors tolerated before giving up on the stream.
 const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 32;
 
+/// Native rates supported by the playback and resampling pipeline.
+fn validate_sample_rate(hz: u32) -> Result<u32, DecodeError> {
+    if (8_000..=192_000).contains(&hz) {
+        Ok(hz)
+    } else {
+        Err(DecodeError::Decoder(format!("unsupported sample rate: {hz} Hz")))
+    }
+}
+
 /// Stereo interleaved decoder over any Symphonia `MediaSource`.
 pub struct StreamDecoder {
     format: Box<dyn FormatReader>,
@@ -94,15 +103,17 @@ impl StreamDecoder {
         };
         let codec_params = track.codec_params.as_ref().ok_or(DecodeError::NoTrack)?;
         let audio_params = codec_params.audio().ok_or(DecodeError::NoTrack)?;
+        if let Some(hz) = audio_params.sample_rate {
+            validate_sample_rate(hz)?;
+        }
         let decoder = symphonia::default::get_codecs()
             .make_audio_decoder(audio_params, &AudioDecoderOptions::default())
             .map_err(|e| DecodeError::Decoder(e.to_string()))?;
-        let sample_rate = decoder
+        let sample_rate = validate_sample_rate(decoder
             .codec_params()
             .sample_rate
             .or_else(|| codec_params.audio().and_then(|a| a.sample_rate))
-            .unwrap_or(44_100)
-            .max(1);
+            .unwrap_or(44_100))?;
         let source_channels = decoder
             .codec_params()
             .channels
@@ -190,6 +201,11 @@ impl StreamDecoder {
     /// The returned slice is interleaved stereo (`[l, r, l, r, ...]`) and stays valid until
     /// the next call.
     pub fn next_chunk(&mut self) -> Result<Option<&[f32]>, DecodeError> {
+        Ok(self.next_chunk_with_rate()?.map(|(_, pcm)| pcm))
+    }
+
+    /// Each packet carries its own validated rate, including the first packet after a change.
+    pub fn next_chunk_with_rate(&mut self) -> Result<Option<(u32, &[f32])>, DecodeError> {
         if self.eof {
             return Ok(None);
         }
@@ -245,6 +261,13 @@ impl StreamDecoder {
             self.consecutive_errors = 0;
             self.packets_decoded += 1;
 
+            self.sample_rate = match validate_sample_rate(decoded.spec().rate()) {
+                Ok(rate) => rate,
+                Err(error) => {
+                    self.eof = true;
+                    return Err(error);
+                }
+            };
             let frames = decoded.frames();
             if frames == 0 {
                 continue;
@@ -253,9 +276,6 @@ impl StreamDecoder {
             // Keep the spec in sync if the container lied in codec params.
             if self.source_channels != ch {
                 self.source_channels = ch;
-            }
-            if self.sample_rate == 0 {
-                self.sample_rate = decoded.spec().rate().max(1);
             }
 
             // Skip frames for mid-segment seek.
@@ -306,7 +326,7 @@ impl StreamDecoder {
             if self.out.is_empty() {
                 continue;
             }
-            return Ok(Some(&self.out));
+            return Ok(Some((self.sample_rate, &self.out)));
         }
     }
 
@@ -359,6 +379,20 @@ mod tests {
                 (s, -s * 0.5)
             })
             .collect()
+    }
+
+    #[test]
+    fn rate_bounds_are_checked_at_open_and_for_decoded_specs() {
+        assert!(matches!(
+            StreamDecoder::open(Box::new(Cursor::new(wav_bytes(1, 1, &[(0.0, 0.0)]))), Some("wav")),
+            Err(DecodeError::Decoder(_))
+        ));
+        for hz in [0, 7_999, 192_001, u32::MAX] {
+            assert!(matches!(validate_sample_rate(hz), Err(DecodeError::Decoder(_))));
+        }
+        for hz in [8_000, 44_100, 192_000] {
+            assert_eq!(validate_sample_rate(hz).unwrap(), hz);
+        }
     }
 
     #[test]

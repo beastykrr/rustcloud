@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tauri::{Emitter, State};
+use zeroize::Zeroize;
 
 use crate::state::{sanitize_oauth_token, ProfileRef};
 use crate::{color, AppState};
@@ -121,16 +122,45 @@ fn net_error(context: &str, err: NetError) -> String {
 /// Clear an OAuth token rejected with HTTP 401 from memory and `settings.json`, and tell the
 /// frontend once so it can show the expiry notice without retrying the dead token in a loop.
 pub fn expire_oauth(state: &AppState, app: &tauri::AppHandle) {
-    let had_token = state.client.has_token() || state.client.oauth_token().is_some();
-    let had_setting = state.settings.lock().oauth_token.take().is_some();
-    state.client.set_token(None);
+    match forget_oauth(state, true) {
+        Ok(true) => { let _ = app.emit("oauth-expired", ()); }
+        Ok(false) => {} // The request belonged to a superseded account.
+        Err(error) => eprintln!("rustcloud: OAuth cleanup: {error}"),
+    }
+}
+
+fn clear_private_meta(cache: Option<&rc_cache::Cache>) -> Result<(), String> {
+    if let Some(cache) = cache { cache.clear_category(false).map_err(|e| e.to_string())?; }
+    Ok(())
+}
+
+/// Never clear an active/new credential for a delayed error from an old login.
+fn clear_session(client: &SoundCloudClient, rejected_only: bool) -> bool {
+    if rejected_only {
+        client.rejected_token_generation().is_some_and(|generation| client.clear_if_rejected(generation))
+    } else {
+        client.set_token(None);
+        true
+    }
+}
+
+fn forget_oauth(state: &AppState, rejected_only: bool) -> Result<bool, String> {
+    let mut epoch = state.private_cache_epoch.lock();
+    if !clear_session(&state.client, rejected_only) { return Ok(false); }
+    *epoch = epoch.wrapping_add(1);
+    {
+        let mut settings = state.settings.lock();
+        settings.oauth_token.zeroize();
+        settings.account_cache_scope = None;
+    }
+    *state.cache_namespace.lock() = None;
     state.invalidate_home();
-    if had_setting {
-        let _ = state.persist_settings();
-    }
-    if had_token || had_setting {
-        let _ = app.emit("oauth-expired", ());
-    }
+    state.discover.lock().take();
+    *state.like_changes.lock() = LikeChanges::default();
+    let clean = clear_private_meta(state.cache.as_ref());
+    // Do not skip credential persistence even if cache cleanup failed.
+    let saved = state.persist_settings();
+    clean.and(saved).map(|()| true)
 }
 
 fn oauth_net_error(state: &AppState, app: &tauri::AppHandle, context: &str, err: NetError) -> String {
@@ -193,26 +223,23 @@ fn profile_dto(user: rc_core::User) -> ProfileDto {
     }
 }
 
-fn allowed_artwork_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    (lower.starts_with("https://") || lower.starts_with("http://"))
-        && (lower.contains(".sndcdn.com/") || lower.contains("soundcloud.com/"))
+fn allowed_cdn_url(input: &str, artwork: bool) -> bool {
+    // Url normalizes explicit default ports and empty userinfo: reject those in the
+    // original authority as well. No normalization of backslashes or control bytes.
+    let Some((scheme, after)) = input.split_once("://") else { return false; };
+    let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+    if !scheme.eq_ignore_ascii_case("https") || input.contains('\\') ||
+        input.chars().any(|c| c.is_control() || c.is_whitespace()) ||
+        authority.is_empty() || authority.contains([':', '@', '%']) || !authority.is_ascii() { return false; }
+    let Ok(url) = url::Url::parse(input) else { return false; };
+    let Some(url::Host::Domain(host)) = url.host() else { return false; };
+    let under = |base: &str| host == base || host.strip_suffix(base).is_some_and(|prefix| prefix.ends_with('.'));
+    url.scheme() == "https" && url.port().is_none() && url.username().is_empty() && url.password().is_none() &&
+        !host.ends_with('.') && (under("sndcdn.com") || (artwork && under("soundcloud.com")))
 }
 
-fn allowed_waveform_url(url: &str) -> bool {
-    parse_http_url(url).is_some()
-}
-
-fn parse_http_url(url: &str) -> Option<url::Url> {
-    let parsed = url::Url::parse(url.trim()).ok()?;
-    if !matches!(parsed.scheme(), "https" | "http") {
-        return None;
-    }
-    if parsed.host_str().is_none() || !parsed.username().is_empty() || parsed.password().is_some() {
-        return None;
-    }
-    Some(parsed)
-}
+fn allowed_artwork_url(url: &str) -> bool { allowed_cdn_url(url, true) }
+fn allowed_waveform_url(url: &str) -> bool { allowed_cdn_url(url, false) }
 
 /// Strict whitelist for the external browser opener: only `https://soundcloud.com/...`.
 pub fn validate_soundcloud_url(url: &str) -> Result<String, String> {
@@ -269,24 +296,50 @@ fn playlist_cache_key(playlist_id: u64) -> String {
     format!("playlist:{playlist_id}")
 }
 
-fn load_library_cache(state: &AppState, user_id: u64) -> Option<ProfileLibraryDto> {
+/// Capture while the account epoch is locked. Never choose a cache namespace
+/// again after an asynchronous fetch; a revoked request must not become "public".
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CacheSession { epoch: u64, auth: (u64, bool, bool), scope: Option<uuid::Uuid> }
+
+impl CacheSession {
+    fn capture(state: &AppState, epoch: u64) -> Self {
+        Self { epoch, auth: state.client.credential_state(), scope: *state.cache_namespace.lock() }
+    }
+    fn usable(self) -> bool { !self.auth.2 && self.auth.1 == self.scope.is_some() }
+    fn key(self, base: String) -> String {
+        match self.scope {
+            Some(id) => format!("{base}:account:{id}"),
+            None => format!("{base}:public"),
+        }
+    }
+}
+
+fn scoped_meta_key(state: &AppState, base: String) -> String {
+    // Synchronous invalidation; never downgrade to "public" on a rejected token.
+    match *state.cache_namespace.lock() {
+        Some(scope) => format!("{base}:account:{scope}"),
+        None => format!("{base}:public"),
+    }
+}
+
+fn load_library_cache(state: &AppState, key: &str) -> Option<ProfileLibraryDto> {
     let cache = state.cache.as_ref()?;
     let mut dto: ProfileLibraryDto = cache
-        .kv_get_json(&library_cache_key(user_id), LIBRARY_TTL_SECS)
+        .kv_get_json(key, LIBRARY_TTL_SECS)
         .ok()??;
     dto.from_cache = true;
     dto.errors.clear();
     Some(dto)
 }
 
-fn store_library_cache(state: &AppState, user_id: u64, dto: &ProfileLibraryDto) {
+fn store_library_cache(state: &AppState, key: &str, dto: &ProfileLibraryDto) {
     let Some(cache) = state.cache.as_ref() else { return };
     if !dto.errors.is_empty() {
         return;
     }
     let mut payload = dto.clone();
     payload.from_cache = false;
-    let _ = cache.kv_put_json(&library_cache_key(user_id), &payload);
+    let _ = cache.kv_put_json(key, &payload);
 }
 
 fn fetch_profile_library(
@@ -383,11 +436,18 @@ async fn profile_library_inner(
     if user_id == 0 {
         return Err("Некорректный идентификатор профиля".into());
     }
-    if !force {
-        if let Some(cached) = load_library_cache(&state, user_id) {
-            return Ok(cached);
+    let (session, key) = {
+        let gate = state.private_cache_epoch.lock();
+        let session = CacheSession::capture(&state, *gate);
+        if !session.usable() {
+            drop(gate); expire_oauth(&state, app); return Err(OAUTH_EXPIRED_MESSAGE.into());
         }
-    }
+        let key = session.key(library_cache_key(user_id));
+        if !force {
+            if let Some(cached) = load_library_cache(&state, &key) { return Ok(cached); }
+        }
+        (session, key)
+    };
     let before = state.like_changes.lock().version;
     let client: Arc<SoundCloudClient> = state.client.clone();
     let fetched = tauri::async_runtime::spawn_blocking(move || fetch_profile_library(&client, user_id))
@@ -396,7 +456,7 @@ async fn profile_library_inner(
     let (dto, token_rejected) = match fetched {
         Ok(pair) => pair,
         Err(message) => {
-            if state.client.oauth_token().is_some() && !state.client.has_token() {
+            if state.client.token_rejected() {
                 expire_oauth(&state, app);
             }
             return Err(message);
@@ -404,11 +464,18 @@ async fn profile_library_inner(
     };
     if token_rejected {
         expire_oauth(&state, app);
+        return Err(OAUTH_EXPIRED_MESSAGE.into());
+    }
+    let gate = state.private_cache_epoch.lock();
+    if CacheSession::capture(&state, *gate) != session {
+        drop(gate);
+        expire_oauth(&state, app);
+        return Err("Account changed during request".into());
     }
     let changes = state.like_changes.lock();
     let mut dto = dto;
     changes.reconcile(before, user_id, &mut dto.likes);
-    store_library_cache(&state, user_id, &dto);
+    store_library_cache(&state, &key, &dto);
     Ok(dto)
 }
 
@@ -471,23 +538,36 @@ pub async fn refresh_profile_library(
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_playlist_tracks(
     state: State<'_, AppState>,
+    app: tauri::AppHandle,
     playlist_id: u64,
 ) -> Result<Playlist, String> {
     if playlist_id == 0 {
         return Err("Некорректный идентификатор плейлиста".into());
     }
-    let key = playlist_cache_key(playlist_id);
-    if let Some(cache) = state.cache.as_ref() {
-        if let Ok(Some(cached)) = cache.kv_get_json::<Playlist>(&key, LIBRARY_TTL_SECS) {
-            return Ok(cached);
+    let (session, key) = {
+        let gate = state.private_cache_epoch.lock();
+        let session = CacheSession::capture(&state, *gate);
+        if !session.usable() {
+            drop(gate); expire_oauth(&state, &app); return Err(OAUTH_EXPIRED_MESSAGE.into());
         }
-    }
+        let key = session.key(playlist_cache_key(playlist_id));
+        if let Some(cache) = state.cache.as_ref() {
+            if let Ok(Some(cached)) = cache.kv_get_json::<Playlist>(&key, LIBRARY_TTL_SECS) { return Ok(cached); }
+        }
+        (session, key)
+    };
     let client = state.client.clone();
     let mut playlist = tauri::async_runtime::spawn_blocking(move || client.playlist_hydrated(PlaylistId(playlist_id)))
         .await
         .map_err(|e| format!("Не удалось загрузить плейлист: {e}"))?
-        .map_err(|e| net_error("Не удалось загрузить плейлист", e))?;
+        .map_err(|e| oauth_net_error(&state, &app, "Не удалось загрузить плейлист", e))?;
     upgrade_playlist(&mut playlist);
+    let gate = state.private_cache_epoch.lock();
+    if CacheSession::capture(&state, *gate) != session {
+        drop(gate);
+        expire_oauth(&state, &app);
+        return Err("Account changed during request".into());
+    }
     if let Some(cache) = state.cache.as_ref() {
         let _ = cache.kv_put_json(&key, &playlist);
     }
@@ -618,7 +698,7 @@ pub async fn set_track_like(
     .map_err(|e| format!("Не удалось изменить лайк: {e}"))?
     .map_err(|e| oauth_net_error(&state, &app, "Не удалось изменить лайк", e))?;
     if let Some(cache) = state.cache.as_ref() {
-        let _ = cache.kv_delete(&library_cache_key(user_id));
+        let _ = cache.kv_delete(&scoped_meta_key(&state, library_cache_key(user_id)));
     }
     Ok(())
 }
@@ -651,8 +731,12 @@ impl LikeChanges {
 #[tauri::command(rename_all = "snake_case")]
 pub async fn toggle_like(state: State<'_, AppState>, app: tauri::AppHandle, mut track: Track, liked: bool) -> Result<bool, String> {
     if track.id.0 == 0 { return Err("Некорректный трек".into()); }
-    let account = state.client.oauth_token();
-    let remote = if account.is_some() {
+    let session = {
+        let gate = state.private_cache_epoch.lock();
+        CacheSession::capture(&state, *gate)
+    };
+    if !session.usable() { expire_oauth(&state, &app); return Err(OAUTH_EXPIRED_MESSAGE.into()); }
+    let remote = if session.auth.1 {
         let c = state.client.clone();
         let tid = track.id;
         let owner = tauri::async_runtime::spawn_blocking(move || {
@@ -662,15 +746,17 @@ pub async fn toggle_like(state: State<'_, AppState>, app: tauri::AppHandle, mut 
         }).await.map_err(|e| e.to_string())?.map_err(|e| oauth_net_error(&state, &app, "Не удалось изменить лайк", e))?;
         Some(owner)
     } else { None };
-    if state.client.oauth_token() != account { return Err("Аккаунт изменился; обновите библиотеку".into()); }
+    let _epoch = state.private_cache_epoch.lock();
+    if CacheSession::capture(&state, *_epoch) != session { return Err("Аккаунт изменился; обновите библиотеку".into()); }
     upgrade_track(&mut track);
     {
         let mut changes = state.like_changes.lock();
         if let Some(id) = remote {
             changes.push(id, &track, liked);
-            if let Some(mut cached) = load_library_cache(&state, id) {
+            let key = session.key(library_cache_key(id));
+            if let Some(mut cached) = load_library_cache(&state, &key) {
                 update_likes(&mut cached.likes, &track, liked);
-                store_library_cache(&state, id, &cached);
+                store_library_cache(&state, &key, &cached);
             }
         }
         let mut s = state.settings.lock();
@@ -708,7 +794,7 @@ pub async fn toggle_follow_artist(state: State<'_, AppState>, app: tauri::AppHan
     tauri::async_runtime::spawn_blocking(move || c.set_following(UserId(user_id), following)).await
         .map_err(|e| e.to_string())?.map_err(|e| oauth_net_error(&state, &app, "Не удалось изменить подписку", e))?;
     if let Some(profile) = state.settings.lock().profile.as_ref() {
-        if let Some(cache) = &state.cache { let _ = cache.kv_delete(&library_cache_key(profile.user_id)); }
+        if let Some(cache) = &state.cache { let _ = cache.kv_delete(&scoped_meta_key(&state, library_cache_key(profile.user_id))); }
     }
     state.invalidate_home();
     Ok(())
@@ -826,49 +912,45 @@ pub async fn login_oauth(
     state: State<'_, AppState>,
     token: String,
 ) -> Result<AccountStatusDto, String> {
-    let Some(clean) = sanitize_oauth_token(Some(&token)) else {
-        return Err("Некорректный OAuth-токен: пустое значение или недопустимые символы".into());
-    };
-    let previous = state.client.oauth_token();
-    state.client.set_token(Some(clean.clone()));
-    let client = state.client.clone();
-    let user = match tauri::async_runtime::spawn_blocking(move || client.get_me()).await {
-        Ok(Ok(user)) => user,
-        Ok(Err(err)) => {
-            state.client.set_token(previous);
-            return Err(net_error("Не удалось войти по OAuth-токену", err));
-        }
-        Err(err) => {
-            state.client.set_token(previous);
-            return Err(format!("Не удалось войти по OAuth-токену: {err}"));
-        }
-    };
+    let token = zeroize::Zeroizing::new(token);
+    let clean = zeroize::Zeroizing::new(sanitize_oauth_token(Some(&token)).ok_or("Invalid OAuth token")?);
+    let expected_epoch = *state.private_cache_epoch.lock();
+    // Verify in an isolated client. A failed login must not temporarily authenticate
+    // concurrent fetches, alter the active account, or leak data into the old cache.
+    let probe = SoundCloudClient::new(Some(&state.paths.cache_dir));
+    probe.set_token(Some(clean.to_string()));
+    let user = tauri::async_runtime::spawn_blocking(move || probe.get_me()).await
+        .map_err(|e| e.to_string())?.map_err(|e| net_error("OAuth", e))?;
     let dto = profile_dto(user);
-    if dto.id == 0 {
-        state.client.set_token(previous);
-        return Err("SoundCloud не вернул профиль для этого токена".into());
-    }
+    if dto.id == 0 { return Err("Invalid account profile".into()); }
+    let mut epoch = state.private_cache_epoch.lock();
+    if *epoch != expected_epoch { return Err("Account changed during login".into()); }
+    clear_private_meta(state.cache.as_ref())?;
+    let scope = uuid::Uuid::new_v4();
     {
         let mut settings = state.settings.lock();
-        settings.oauth_token = Some(clean);
-        settings.profile = Some(ProfileRef {
-            username: dto.username.clone(),
-            user_id: dto.id,
-            avatar_url: dto.avatar_url.clone(),
-        });
+        let mut next = settings.clone();
+        next.oauth_token.zeroize();
+        next.oauth_token = Some(clean.to_string());
+        next.account_cache_scope = Some(scope);
+        next.profile = Some(ProfileRef { username: dto.username, user_id: dto.id, avatar_url: dto.avatar_url });
+        if let Err(e) = crate::state::save_settings(&state.paths, &next) { next.oauth_token.zeroize(); return Err(e); }
+        settings.oauth_token.zeroize();
+        *settings = next;
     }
+    *epoch = epoch.wrapping_add(1);
+    *state.cache_namespace.lock() = Some(scope);
+    state.client.set_token(Some(clean.to_string()));
+    *state.like_changes.lock() = LikeChanges::default();
+    state.discover.lock().take();
     state.invalidate_home();
-    state.persist_settings()?;
     Ok(account_status(&state))
 }
 
 /// Forget the OAuth token (public profile reference is kept).
 #[tauri::command]
 pub fn logout_oauth(state: State<'_, AppState>) -> Result<AccountStatusDto, String> {
-    state.client.set_token(None);
-    state.settings.lock().oauth_token = None;
-    state.invalidate_home();
-    state.persist_settings()?;
+    forget_oauth(&state, false)?;
     Ok(account_status(&state))
 }
 
@@ -947,28 +1029,32 @@ pub async fn get_discover_tracks(state: State<'_, AppState>) -> Result<Vec<Track
 #[tauri::command]
 pub async fn get_home_data(
     state: State<'_, AppState>,
+    app: tauri::AppHandle,
     force: Option<bool>,
 ) -> Result<HomeDataDto, String> {
-    let (profile_id, mut likes) = {
-        let settings = state.settings.lock();
-        (settings.profile.as_ref().map(|profile| profile.user_id), settings.local_likes.clone())
-    };
-    let token_at_start = state.client.oauth_token();
-    let authenticated = state.client.has_token();
-    let epoch = state.home_epoch.load(std::sync::atomic::Ordering::Acquire);
-    if !force.unwrap_or(false) {
-        if let Some(cached) = state.home.lock().clone() {
-            if cached.profile_id == profile_id
-                && cached.authenticated == authenticated
-                && cached.fetched_at.elapsed() < std::time::Duration::from_secs(if cached.warnings.is_empty() { 120 } else { 30 })
-            {
-                return Ok(cached);
+    let (session, profile_id, mut likes, epoch) = {
+        let gate = state.private_cache_epoch.lock();
+        let session = CacheSession::capture(&state, *gate);
+        if !session.usable() { drop(gate); expire_oauth(&state, &app); return Err(OAUTH_EXPIRED_MESSAGE.into()); }
+        let (profile_id, likes) = {
+            let settings = state.settings.lock();
+            (settings.profile.as_ref().map(|profile| profile.user_id), settings.local_likes.clone())
+        };
+        let epoch = state.home_epoch.load(std::sync::atomic::Ordering::Acquire);
+        if !force.unwrap_or(false) {
+            if let Some(cached) = state.home.lock().clone() {
+                if cached.profile_id == profile_id && cached.authenticated == session.auth.1
+                    && cached.fetched_at.elapsed() < std::time::Duration::from_secs(if cached.warnings.is_empty() {120} else {30}) {
+                    return Ok(cached);
+                }
             }
         }
-    }
+        (session, profile_id, likes, epoch)
+    };
+    let authenticated = session.auth.1;
     let mut followings = Vec::new();
     let mut playlists = Vec::new();
-    if let Some(cached) = profile_id.and_then(|id| load_library_cache(&state, id)) {
+    if let Some(cached) = profile_id.and_then(|id| load_library_cache(&state, &session.key(library_cache_key(id)))) {
         let mut seen: HashSet<_> = likes.iter().map(|track| track.id).collect();
         likes.extend(cached.likes.into_iter().filter(|track| seen.insert(track.id)));
         followings = cached.followings.into_iter().map(|user| rc_core::User {
@@ -1009,8 +1095,10 @@ pub async fn get_home_data(
         }
     }
     // A slow response from an earlier login must never populate the current account's cache.
+    let gate = state.private_cache_epoch.lock();
     let current_profile = state.settings.lock().profile.as_ref().map(|profile| profile.user_id);
-    if current_profile != profile_id || state.client.oauth_token() != token_at_start || state.client.has_token() != authenticated {
+    if current_profile != profile_id || CacheSession::capture(&state, *gate) != session {
+        drop(gate); expire_oauth(&state, &app);
         return Err("Профиль изменился во время загрузки главной. Обновите страницу.".into());
     }
     let mut cached = state.home.lock();
@@ -1070,12 +1158,7 @@ pub async fn extract_artwork_color(
 
     let client = state.client.clone();
     let key = trimmed.clone();
-    let rgb = tauri::async_runtime::spawn_blocking(move || {
-        let bytes = client
-            .get_bytes(&key)
-            .map_err(|e| net_error("Не удалось скачать обложку", e))?;
-        color::dominant_color_from_image(&bytes)
-    })
+    let rgb = tauri::async_runtime::spawn_blocking(move || color::fetch_artwork_color(&client, &key))
     .await
     .map_err(|e| format!("Не удалось извлечь цвет обложки: {e}"))??;
 
@@ -1149,11 +1232,52 @@ mod tests {
     }
 
     #[test]
-    fn waveform_url_accepts_only_http_and_https() {
+    fn only_valid_asset_origins_are_accepted() {
         assert!(allowed_waveform_url("https://wave.sndcdn.com/abc_m.json"));
-        assert!(allowed_waveform_url("http://127.0.0.1:9000/w.json"));
-        assert!(!allowed_waveform_url("file:///C:/secret.json"));
-        assert!(!allowed_waveform_url("javascript:alert(1)"));
-        assert!(!allowed_waveform_url(""));
+        assert!(allowed_waveform_url("https://sndcdn.com/file"));
+        assert!(allowed_artwork_url("https://i1.sndcdn.com/file"));
+        assert!(allowed_artwork_url("https://soundcloud.com/file"));
+        assert!(!allowed_waveform_url("https://soundcloud.com/file"));
+        for url in ["http://sndcdn.com/file", "https://i1.sndcdn.com:443/file", "https://sndcdn.com./file",
+                    "https://a@i1.sndcdn.com/file", "https://@sndcdn.com/file", "https://cdn.invalid/sndcdn.com/file",
+                    "https://localhost/file", "https://[::1]/file", "https://[::ffff:127.0.0.1]/file", "https://evilsndcdn.com/file"] {
+            assert!(!allowed_waveform_url(url) && !allowed_artwork_url(url));
+        }
+    }
+
+    #[test]
+    fn cache_keys_do_not_reclassify_rejected_requests_as_public() {
+        let scope = uuid::Uuid::new_v4();
+        let a = CacheSession { epoch: 0, auth: (1, true, false), scope: Some(scope) };
+        let rejected = CacheSession { auth: (1, false, true), ..a };
+        let signed_out = CacheSession { epoch: 1, auth: (2, false, false), scope: None };
+        assert!(a.usable() && !rejected.usable() && signed_out.usable());
+        assert_eq!(a.key("library:1".into()), rejected.key("library:1".into()));
+        assert_ne!(a.key("library:1".into()), signed_out.key("library:1".into()));
+    }
+
+    #[test]
+    fn stale_expiry_leaves_replacement_session_active() {
+        let client = SoundCloudClient::new(None);
+        client.set_token(Some("synthetic-old".into()));
+        client.set_token(Some("synthetic-new".into()));
+        assert!(!clear_session(&client, true));
+        assert!(client.has_token());
+        assert_eq!(client.oauth_token().as_deref(), Some("synthetic-new"));
+        assert!(clear_session(&client, false));
+        assert!(!client.has_token());
+    }
+
+    #[test]
+    fn clearing_account_cache_removes_private_playlist_and_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = rc_cache::Cache::open(dir.path(), 1024 * 1024).unwrap();
+        for key in [library_cache_key(1), playlist_cache_key(2)] {
+            cache.kv_put_json(&key, &"fixture").unwrap();
+        }
+        clear_private_meta(Some(&cache)).unwrap();
+        for key in [library_cache_key(1), playlist_cache_key(2)] {
+            assert_eq!(cache.kv_get_json::<String>(&key, LIBRARY_TTL_SECS).unwrap(), None);
+        }
     }
 }

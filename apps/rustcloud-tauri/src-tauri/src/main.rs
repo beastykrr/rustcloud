@@ -20,6 +20,7 @@ use serde::Serialize;
 use tauri::{Emitter, Manager, State};
 
 mod cache_admin;
+mod credentials;
 mod color;
 mod tray_lifecycle;
 mod library;
@@ -96,6 +97,9 @@ struct AppState {
     player: Mutex<Player>,
     spectrum: Mutex<SpectrumState>,
     queue_tracks: Mutex<Vec<Track>>,
+    queue_edit: Mutex<()>,
+    private_cache_epoch: Mutex<u64>,
+    cache_namespace: Mutex<Option<uuid::Uuid>>,
     settings: Mutex<AppStateDto>,
     color_cache: Mutex<library::ColorCache>,
     like_changes: Mutex<library::LikeChanges>,
@@ -179,8 +183,8 @@ fn themes_dir_for(paths: &AppPaths) -> PathBuf {
 fn ensure_example_theme(dir: &Path) {
     let _ = fs::create_dir_all(dir);
     let path = dir.join("example-custom.css");
-    if !path.exists() {
-        let _ = fs::write(path, EXAMPLE_THEME);
+    if let Ok(mut file) = fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        let _ = std::io::Write::write_all(&mut file, EXAMPLE_THEME.as_bytes());
     }
 }
 
@@ -255,19 +259,19 @@ fn make_queue_source(state: &AppState, track: &Track) -> Arc<dyn StreamSource> {
             track.title.clone(),
             "not streamable",
             track.duration_ms,
-        )) as Arc<dyn StreamSource>;
+        ).with_track_id(track.id.0)) as Arc<dyn StreamSource>;
     }
     match track.access {
         TrackAccess::Unavailable => Arc::new(UnavailableSource::new(
             track.title.clone(),
             "unavailable",
             track.duration_ms,
-        )) as Arc<dyn StreamSource>,
+        ).with_track_id(track.id.0)) as Arc<dyn StreamSource>,
         TrackAccess::DrmProtected => Arc::new(UnavailableSource::new(
             track.title.clone(),
             "drm-protected",
             track.duration_ms,
-        )) as Arc<dyn StreamSource>,
+        ).with_track_id(track.id.0)) as Arc<dyn StreamSource>,
         TrackAccess::Full | TrackAccess::PreviewOnly => Arc::new(SoundCloudStreamSource::new(
             track,
             state.client.clone(),
@@ -280,6 +284,7 @@ fn make_queue_source(state: &AppState, track: &Track) -> Arc<dyn StreamSource> {
 /// `try_recv` so `record_started` runs exactly once per transition.
 fn snapshot_inner(state: &AppState) -> SnapshotDto {
     let handle = state.player.lock().handle().clone();
+    let _edit = state.queue_edit.lock();
     let snap = handle.snapshot();
     let spectrum = if state.settings.lock().show_visualizer { capture_spectrum(&handle.audio(), &state.spectrum) } else { Vec::new() };
     let queue_rev = state.queue_rev();
@@ -423,6 +428,7 @@ fn spawn_player_observer(app: tauri::AppHandle) {
                 record_started(&state, index);
             }
 
+            let edit = state.queue_edit.lock();
             let snap = handle.snapshot();
             let (current_track, next_track, current_track_id) = {
                 let queue = state.queue_tracks.lock();
@@ -432,6 +438,7 @@ fn spawn_player_observer(app: tauri::AppHandle) {
                 (current, next, id)
             };
 
+            drop(edit);
             // Best-effort play-history ping once ~30 s of actual playback have elapsed.
             let sync_history = state.settings.lock().sync_play_history && state.client.has_token();
             if let Some(tid) = current_track_id.filter(|_| sync_history) {
@@ -528,6 +535,7 @@ async fn search_tracks(state: State<'_, AppState>, query: String) -> Result<Vec<
 
 #[tauri::command]
 fn play_track(state: State<'_, AppState>, track: Track) -> Result<(), String> {
+    let _edit = state.queue_edit.lock();
     let source = make_source(&state, &track)?;
     state.queue_tracks.lock().push(track);
     {
@@ -541,6 +549,7 @@ fn play_track(state: State<'_, AppState>, track: Track) -> Result<(), String> {
 
 #[tauri::command]
 fn play_track_at(state: State<'_, AppState>, track: Track, start_ms: u64) -> Result<(), String> {
+    let _edit = state.queue_edit.lock();
     let source = make_source(&state, &track)?;
     state.queue_tracks.lock().push(track);
     state
@@ -559,6 +568,7 @@ fn play_context(
     tracks: Vec<Track>,
     start_index: usize,
 ) -> Result<(), String> {
+    let _edit = state.queue_edit.lock();
     if tracks.is_empty() {
         return Err("Список треков пуст".into());
     }
@@ -582,6 +592,7 @@ fn play_context(
 
 #[tauri::command]
 fn enqueue_track(state: State<'_, AppState>, track: Track) -> Result<(), String> {
+    let _edit = state.queue_edit.lock();
     let source = make_source(&state, &track)?;
     state.queue_tracks.lock().push(track);
     {
@@ -595,6 +606,7 @@ fn enqueue_track(state: State<'_, AppState>, track: Track) -> Result<(), String>
 
 #[tauri::command]
 fn play_next(state: State<'_, AppState>, track: Track) -> Result<(), String> {
+    let _edit = state.queue_edit.lock();
     let source = make_source(&state, &track)?;
     // Ask the coordinator where the entry actually landed: an auto-advance racing between a
     // snapshot read and the insert would otherwise put the mirror and the player out of sync.
@@ -669,22 +681,26 @@ fn player_set_repeat(state: State<'_, AppState>, mode: String) -> Result<(), Str
 
 #[tauri::command]
 fn queue_remove(state: State<'_, AppState>, index: usize) -> Result<(), String> {
-    {
-        let player = state.player.lock();
-        player.handle().send(Command::RemoveAt(index));
-    }
-    let mut queue = state.queue_tracks.lock();
-    if index < queue.len() {
-        queue.remove(index);
-    }
-    drop(queue);
+    let _edit = state.queue_edit.lock();
+    let mut mirror = state.queue_tracks.lock();
+    let expected = mirror.get(index).ok_or("Queue index out of range")?.id.0;
+    let ack = state.player.lock().handle().remove_at_sync(index, expected).ok_or("Player unavailable")?;
+    // Preserve distinct metadata of repeated entries; never guess using a stale current index.
+    if ack.removed { mirror.remove(index); }
+    let mut by_id = std::collections::HashMap::<u64, std::collections::VecDeque<Track>>::new();
+    for item in mirror.iter().cloned() { by_id.entry(item.id.0).or_default().push_back(item); }
+    let updated = ack.track_ids.iter().map(|id| by_id.get_mut(id).and_then(|q| q.pop_front()).ok_or("Unknown coordinator track")).collect::<Result<Vec<_>, _>>()?;
+    if ack.current.is_some_and(|i| i >= updated.len()) { return Err("Invalid coordinator cursor".into()); }
+    *mirror = updated;
     state.bump_queue();
     state.wake.notify();
+    if !ack.removed { return Err("Queue changed; refresh and retry".into()); }
     Ok(())
 }
 
 #[tauri::command]
 fn queue_jump(state: State<'_, AppState>, index: usize) -> Result<(), String> {
+    let _edit = state.queue_edit.lock();
     let len = state.queue_tracks.lock().len();
     if index >= len {
         return Err("Элемент очереди не найден".into());
@@ -696,6 +712,7 @@ fn queue_jump(state: State<'_, AppState>, index: usize) -> Result<(), String> {
 
 #[tauri::command]
 fn queue_clear(state: State<'_, AppState>) -> Result<(), String> {
+    let _edit = state.queue_edit.lock();
     {
         let player = state.player.lock();
         player.handle().send(Command::ClearQueue);
@@ -712,6 +729,7 @@ fn get_queue(
     offset: usize,
     limit: usize,
 ) -> Result<QueuePageDto, String> {
+    let _edit = state.queue_edit.lock();
     let current_index = state.player.lock().handle().snapshot().current;
     let queue = state.queue_tracks.lock();
     let total = queue.len();
@@ -864,7 +882,7 @@ fn list_themes(state: State<'_, AppState>) -> Result<Vec<String>, String> {
     let mut names: Vec<String> = fs::read_dir(&dir)
         .map_err(|e| format!("Не удалось открыть папку тем: {e}"))?
         .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.path().is_file())
+        .filter(|entry| entry.file_type().map(|t| t.is_file()).unwrap_or(false))
         .filter_map(|entry| entry.file_name().into_string().ok())
         .filter(|name| name.to_ascii_lowercase().ends_with(".css"))
         .collect();
@@ -872,8 +890,16 @@ fn list_themes(state: State<'_, AppState>) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_custom_css(state: State<'_, AppState>, name: String) -> Result<String, String> {
+    let dir = themes_dir_for(&state.paths);
+    ensure_example_theme(&dir);
+    read_theme(&dir, &name)
+}
+
+const MAX_THEME_BYTES: u64 = 256 * 1024;
+fn read_theme(dir: &Path, name: &str) -> Result<String, String> {
+    use std::io::Read;
     let trimmed = name.trim();
     let file_name = Path::new(trimmed)
         .file_name()
@@ -885,10 +911,29 @@ fn read_custom_css(state: State<'_, AppState>, name: String) -> Result<String, S
     {
         return Err("Недопустимое имя файла темы".into());
     }
-    let dir = themes_dir_for(&state.paths);
-    ensure_example_theme(&dir);
-    fs::read_to_string(dir.join(file_name))
-        .map_err(|e| format!("Не удалось прочитать {file_name}: {e}"))
+    let path = dir.join(file_name);
+    let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > MAX_THEME_BYTES { return Err("Not a regular CSS file within 256 KiB".into()); }
+    let mut options = fs::OpenOptions::new(); options.read(true);
+    #[cfg(windows)] {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)] {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > MAX_THEME_BYTES { return Err("Invalid theme file".into()); }
+    #[cfg(windows)] {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0 { return Err("Theme links are not allowed".into()); }
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_THEME_BYTES + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_THEME_BYTES { return Err("Theme exceeds 256 KiB".into()); }
+    String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -943,7 +988,7 @@ fn clear_history(state: State<'_, AppState>) -> Result<(), String> {
 fn load_app_state(state: State<'_, AppState>) -> Result<AppStateDto, String> {
     let mut view = state.settings.lock().clone();
     // The native client owns OAuth; restoring a WebView must never expose its credential.
-    view.oauth_token = None;
+    zeroize::Zeroize::zeroize(&mut view.oauth_token);
     Ok(view)
 }
 
@@ -988,13 +1033,20 @@ fn toggle_local_like(state: State<'_, AppState>, track: Track) -> Result<bool, S
     Ok(liked)
 }
 
+fn allow_app_navigation(url: &url::Url) -> bool {
+    if !url.username().is_empty() || url.password().is_some() { return false; }
+    matches!((url.scheme(), url.host_str(), url.port()),
+        ("tauri", Some("localhost"), None) | ("http" | "https", Some("tauri.localhost"), None))
+        || (cfg!(debug_assertions) && url.scheme() == "http" && url.host_str() == Some("localhost") && url.port() == Some(1420))
+}
+
 fn main() {
     let paths = AppPaths::detect(false);
     let _ = paths.ensure();
     let themes_dir = themes_dir_for(&paths);
     ensure_example_theme(&themes_dir);
 
-    let settings = load_settings(&paths);
+    let settings = load_settings(&paths).unwrap_or_else(|e| { eprintln!("rustcloud: {e}"); std::process::exit(1); });
     // Set engine flags once at startup; rebuilt windows read the very same config.
     let mut context = tauri::generate_context!();
     context.config_mut().app.windows[0].additional_browser_args =
@@ -1042,6 +1094,9 @@ fn main() {
         player: Mutex::new(player),
         spectrum: Mutex::new(spectrum),
         queue_tracks: Mutex::new(Vec::new()),
+        queue_edit: Mutex::new(()),
+        private_cache_epoch: Mutex::new(0),
+        cache_namespace: Mutex::new(settings.account_cache_scope),
         settings: Mutex::new(settings),
         color_cache: Mutex::new(library::ColorCache::default()),
         like_changes: Mutex::new(library::LikeChanges::default()),
@@ -1057,6 +1112,8 @@ fn main() {
     tauri::Builder::default()
         .manage(state)
         .setup(|app| {
+            tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+                .on_navigation(allow_app_navigation).build()?;
             tray_lifecycle::build_tray(app)?;
             spawn_player_observer(app.handle().clone());
             Ok(())
@@ -1166,5 +1223,34 @@ mod spectrum_demand_tests {
         let bars = capture_spectrum(&audio, &spec);
         assert_eq!(bars.len(), VIS_BANDS);
         assert!(bars.iter().copied().fold(0.0_f32, f32::max) > 0.01);
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    #[test]
+    fn navigation_stays_within_app_origin() {
+        for origin in ["tauri://localhost/", "https://tauri.localhost/", "http://tauri.localhost/page"] {
+            assert!(allow_app_navigation(&url::Url::parse(origin).unwrap()));
+        }
+        for other in ["https://example.invalid/", "https://tauri.localhost:1420/", "file:///index.html"] {
+            assert!(!allow_app_navigation(&url::Url::parse(other).unwrap()));
+        }
+        assert_eq!(allow_app_navigation(&url::Url::parse("http://localhost:1420/").unwrap()), cfg!(debug_assertions));
+    }
+
+    #[test]
+    fn css_requires_regular_bounded_file() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("ok.css"), "body{}").unwrap();
+        assert_eq!(read_theme(dir.path(), "ok.css").unwrap(), "body{}");
+        let over = fs::File::create(dir.path().join("large.css")).unwrap();
+        over.set_len(MAX_THEME_BYTES + 1).unwrap();
+        assert!(read_theme(dir.path(), "large.css").is_err());
+        let bad = dir.path().join("link.css");
+        #[cfg(unix)] std::os::unix::fs::symlink(dir.path().join("ok.css"), &bad).unwrap();
+        #[cfg(windows)] std::os::windows::fs::symlink_file(dir.path().join("ok.css"), &bad).unwrap();
+        assert!(read_theme(dir.path(), "link.css").is_err());
     }
 }

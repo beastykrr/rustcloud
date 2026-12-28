@@ -73,20 +73,45 @@ function createNode(comment: Comment, index: number): CommentNode {
   };
 }
 
-function isAncestor(candidate: CommentNode, node: CommentNode, parentOf: Map<CommentNode, CommentNode>): boolean {
-  let cursor: CommentNode | undefined = candidate;
-  const guard = new Set<CommentNode>();
-  while (cursor && !guard.has(cursor)) {
-    if (cursor === node) return true;
-    guard.add(cursor);
-    cursor = parentOf.get(cursor);
+// Root timestamps are immutable. A Fenwick tree over their sorted coordinates
+// selects the closest predecessor/successor already encountered in input order.
+function timeIndex(roots: CommentNode[]) {
+  const at = new Map<number, CommentNode>();
+  for (const root of roots) if (!at.has(root.comment.timestamp_ms)) at.set(root.comment.timestamp_ms, root);
+  const times = [...at.keys()].sort((a, b) => a - b);
+  const coord = new Map(times.map((value, i) => [value, i]));
+  const seen = new Set<number>();
+  const tree = new Int32Array(times.length + 1);
+  function insert(root: CommentNode) {
+    const time = root.comment.timestamp_ms;
+    if (seen.has(time)) return;
+    seen.add(time);
+    for (let i = coord.get(time)! + 1; i < tree.length; i += i & -i) tree[i]++;
   }
-  return false;
-}
-
-function attach(parent: CommentNode, node: CommentNode, parentOf: Map<CommentNode, CommentNode>): void {
-  parentOf.set(node, parent);
-  parent.replies.push(node);
+  function select(rank: number): number {
+    let pos = 0;
+    for (let bit = 2 ** Math.floor(Math.log2(Math.max(1, times.length))); bit >= 1; bit = Math.floor(bit / 2)) {
+      const next = pos + bit;
+      if (next < tree.length && tree[next] < rank) { rank -= tree[next]; pos = next; }
+    }
+    return pos;
+  }
+  function nearest(time: number): CommentNode | undefined {
+    let lo = 0, hi = times.length;
+    while (lo < hi) { const mid = (lo + hi) >>> 1; if (times[mid] < time) lo = mid + 1; else hi = mid; }
+    function best(left: number, right: number): CommentNode | undefined {
+      const a = at.get(times[left]), b = at.get(times[right]);
+      const da = a ? Math.abs(a.comment.timestamp_ms - time) : Infinity;
+      const db = b ? Math.abs(b.comment.timestamp_ms - time) : Infinity;
+      if (Math.min(da, db) > 1500) return undefined;
+      return da < db || (da === db && a!.index < b!.index) ? a : b;
+    }
+    let before = 0;
+    for (let i = lo; i > 0; i -= i & -i) before += tree[i];
+    const earlier = best(before ? select(before) : -1, before < seen.size ? select(before + 1) : -1);
+    return earlier ?? best(lo - 1, lo);
+  }
+  return { insert, nearest };
 }
 
 /**
@@ -105,74 +130,42 @@ export function buildCommentThreads(comments: Comment[]): CommentThread[] {
     if (!byId.has(node.comment.id)) byId.set(node.comment.id, node);
   }
 
-  const parentOf = new Map<CommentNode, CommentNode>();
-  const placed = new Set<CommentNode>();
-  const roots: CommentNode[] = [];
+  const roots = entries.filter(node => !node.isReply);
+  const byHandle = new Map<string, CommentNode[]>();
+  for (const root of roots) {
+    const handle = root.comment.username.toLowerCase();
+    const list = byHandle.get(handle);
+    if (list) list.push(root); else byHandle.set(handle, [root]);
+  }
+  const times = timeIndex(roots);
   const topLevel: CommentNode[] = [];
-  const rootCandidates = entries.filter((node) => !node.isReply);
-
+  // Accepted edges form a forest with at most one parent per node. Component
+  // membership detects cycles even for long forward-reference chains.
+  const parents = entries.map((_, i) => i);
+  const sizes = entries.map(() => 1);
+  function find(i: number): number {
+    while (parents[i] !== i) { parents[i] = parents[parents[i]]; i = parents[i]; }
+    return i;
+  }
+  function link(node: CommentNode, parent?: CommentNode): boolean {
+    if (!parent) return false;
+    let a = find(node.index), b = find(parent.index);
+    if (a === b) return false;
+    if (sizes[a] < sizes[b]) [a, b] = [b, a];
+    parents[b] = a;
+    sizes[a] += sizes[b];
+    parent.replies.push(node);
+    return true;
+  }
   for (const node of entries) {
-    if (placed.has(node)) continue;
+    if (!node.isReply) { times.insert(node); topLevel.push(node); continue; }
     const parentId = node.comment.parent_id;
-    if (parentId !== null && parentId !== undefined && parentId !== node.comment.id) {
-      const parent = byId.get(parentId);
-      if (parent && !isAncestor(parent, node, parentOf)) {
-        attach(parent, node, parentOf);
-        placed.add(node);
-        continue;
-      }
-    }
-
-    if (node.isReply) {
-      let candidate: CommentNode | null = null;
-      if (node.replyTo) {
-        const handle = node.replyTo.toLowerCase();
-        candidate =
-          rootCandidates.find(
-            (root) =>
-              root !== node &&
-              root.comment.username.toLowerCase() === handle &&
-              !isAncestor(root, node, parentOf),
-          ) ?? null;
-      }
-      if (!candidate) {
-        const near = (root: CommentNode) =>
-          root !== node &&
-          !root.isReply &&
-          Math.abs(root.comment.timestamp_ms - node.comment.timestamp_ms) <= 1500 &&
-          !isAncestor(root, node, parentOf);
-        const earlier = rootCandidates
-          .filter((root) => root.index < node.index && near(root))
-          .sort(
-            (a, b) =>
-              Math.abs(a.comment.timestamp_ms - node.comment.timestamp_ms) -
-              Math.abs(b.comment.timestamp_ms - node.comment.timestamp_ms),
-          )[0];
-        const any = rootCandidates
-          .filter(near)
-          .sort(
-            (a, b) =>
-              Math.abs(a.comment.timestamp_ms - node.comment.timestamp_ms) -
-              Math.abs(b.comment.timestamp_ms - node.comment.timestamp_ms),
-          )[0];
-        candidate = earlier ?? any ?? null;
-      }
-      if (candidate) {
-        attach(candidate, node, parentOf);
-        placed.add(node);
-        continue;
-      }
-      node.orphan = true;
-      placed.add(node);
-      topLevel.push(node);
-      continue;
-    }
-
-    placed.add(node);
-    roots.push(node);
+    if (parentId != null && parentId !== node.comment.id && link(node, byId.get(parentId))) continue;
+    const named = node.replyTo ? byHandle.get(node.replyTo.toLowerCase())?.[0] : undefined;
+    if (link(node, named) || link(node, times.nearest(node.comment.timestamp_ms))) continue;
+    node.orphan = true;
     topLevel.push(node);
   }
-
   return topLevel.map((node) => ({ node }));
 }
 

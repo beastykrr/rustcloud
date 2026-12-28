@@ -126,3 +126,25 @@ test('mention helpers extract handles and split text for highlighting', () => {
     ],
   );
 });
+
+test('indexed threading handles thousands of comments while preserving earlier-root preference', () => {
+  const rows: Comment[] = [];
+  for (let i = 0; i < 1200; i++) {
+    rows.push(makeComment({ id: 2*i+1, username: "root" + i, timestamp_ms: i * 3000 }));
+    rows.push(makeComment({ id: 2*i+2, username: "reply", is_reply: true, timestamp_ms: i * 3000 + 1500 }));
+  }
+  const result = buildCommentThreads(rows);
+  assert.equal(result.length, 1200);
+  for (let i = 0; i < result.length; i++) assert.deepEqual(result[i].node.replies.map(r => r.comment.id), [2*i+2]);
+});
+
+test('nearest-timestamp index falls back to a future root and detects explicit cycles', () => {
+  const rows = [
+    makeComment({id: 11, username: 'x', timestamp_ms: 8000, is_reply: true}),
+    makeComment({id: 12, username: 'later', timestamp_ms: 8020}),
+    makeComment({id: 13, username: 'a', parent_id: 14, timestamp_ms: 20000}),
+    makeComment({id: 14, username: 'b', parent_id: 13, timestamp_ms: 20000}),
+  ];
+  const result = buildCommentThreads(rows);
+  assert.deepEqual(result.map(r => [r.node.comment.id, r.node.replies[0].comment.id]), [[12,11], [14,13]]);
+});

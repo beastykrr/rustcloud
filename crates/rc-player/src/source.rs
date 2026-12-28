@@ -122,6 +122,9 @@ pub trait StreamSource: Send + Sync + fmt::Debug {
     /// Stable identifier used to decide whether a queued request is still relevant.
     fn id(&self) -> u64;
 
+    /// Catalog identity for reconciling a UI queue; distinct from this source instance's id.
+    fn catalog_track_id(&self) -> u64 { self.id() }
+
     /// Human-readable label for diagnostics.
     fn label(&self) -> String;
 
@@ -318,6 +321,7 @@ impl StreamFeeder {
 #[derive(Debug, Clone)]
 pub struct UnavailableSource {
     id: u64,
+    catalog_id: Option<u64>,
     label: String,
     duration_ms: u64,
     reason: String,
@@ -328,14 +332,24 @@ impl UnavailableSource {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
+            catalog_id: None,
             label: label.into(),
             duration_ms,
             reason: reason.into(),
         }
     }
+
+    pub fn with_track_id(mut self, track_id: u64) -> Self {
+        self.catalog_id = Some(track_id);
+        self
+    }
 }
 
 impl StreamSource for UnavailableSource {
+    fn catalog_track_id(&self) -> u64 {
+        self.catalog_id.unwrap_or(self.id)
+    }
+
     fn id(&self) -> u64 {
         self.id
     }

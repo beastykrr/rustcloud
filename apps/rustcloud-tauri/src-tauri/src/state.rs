@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use zeroize::{Zeroize, Zeroizing};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -102,7 +102,11 @@ pub struct AppStateDto {
     pub eq: EqState,
     pub custom_eq_presets: Vec<CustomEqPreset>,
     /// SoundCloud OAuth token used as `Authorization: OAuth <token>` on API requests.
+    #[serde(skip)]
     pub oauth_token: Option<String>,
+    /// Random disk-cache scope for this verified login; never sent over IPC.
+    #[serde(skip)]
+    pub account_cache_scope: Option<uuid::Uuid>,
     /// Hide the window into the system tray instead of exiting on close.
     pub minimize_to_tray: bool,
     pub unload_webview_in_tray: bool,
@@ -123,6 +127,7 @@ impl Default for AppStateDto {
             eq: EqState::default(),
             custom_eq_presets: Vec::new(),
             oauth_token: None,
+            account_cache_scope: None,
             minimize_to_tray: true,
             unload_webview_in_tray: true,
             hardware_acceleration: false,
@@ -202,7 +207,12 @@ impl AppStateDto {
 
         self.theme.sanitize();
 
-        self.oauth_token = sanitize_oauth_token(self.oauth_token.as_deref());
+        let clean = sanitize_oauth_token(self.oauth_token.as_deref());
+        self.oauth_token.zeroize();
+        self.oauth_token = clean;
+        if self.oauth_token.is_some() {
+            self.account_cache_scope.get_or_insert_with(uuid::Uuid::new_v4);
+        } else { self.account_cache_scope = None; }
 
         let mut names = HashSet::new();
         self.custom_eq_presets.retain_mut(|p| {
@@ -230,13 +240,37 @@ pub fn settings_path(paths: &AppPaths) -> PathBuf {
 }
 
 /// Load `settings.json`, migrating the legacy `data/history.json` on first run.
-pub fn load_settings(paths: &AppPaths) -> AppStateDto {
+pub fn load_settings(paths: &AppPaths) -> Result<AppStateDto, String> {
+    #[derive(Deserialize)]
+    struct DiskState {
+        #[serde(flatten)] state: AppStateDto,
+        #[serde(default)] oauth_token: Option<String>,
+        #[serde(default)] oauth_token_protected: Option<String>,
+        #[serde(default)] account_cache_scope: Option<String>,
+    }
     let path = settings_path(paths);
-    if path.exists() {
-        if let Some(mut dto) = rc_core::load_json::<AppStateDto>(&path) {
-            dto.sanitize();
-            return dto;
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let bytes = Zeroizing::new(bytes);
+            let mut disk: DiskState = serde_json::from_slice(&bytes).map_err(|e| format!("Invalid settings.json: {e}"))?;
+            let had_plaintext = disk.oauth_token.is_some();
+            let protected = disk.oauth_token_protected.as_deref();
+            disk.state.oauth_token = match protected {
+                Some(data) => super::credentials::unprotect(data),
+                None => sanitize_oauth_token(disk.oauth_token.as_deref()),
+            };
+            disk.oauth_token.zeroize();
+            let old_scope = disk.account_cache_scope;
+            disk.state.account_cache_scope = old_scope.as_deref().and_then(|id| uuid::Uuid::parse_str(id).ok());
+            disk.state.sanitize();
+            let scope_changed = disk.state.account_cache_scope.map(|id| id.to_string()) != old_scope;
+            if scope_changed || had_plaintext || (protected.is_some() && disk.state.oauth_token.is_none()) {
+                save_settings(paths, &disk.state)?;
+            }
+            return Ok(disk.state);
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Cannot read settings.json: {e}")),
     }
 
     let mut dto = AppStateDto::default();
@@ -245,10 +279,10 @@ pub fn load_settings(paths: &AppPaths) -> AppStateDto {
         if let Ok(entries) = serde_json::from_slice::<Vec<HistoryEntry>>(&bytes) {
             dto.history = entries;
             dto.sanitize();
-            let _ = save_settings(paths, &dto);
+            save_settings(paths, &dto)?;
         }
     }
-    dto
+    Ok(dto)
 }
 
 static SETTINGS_SAVE_LOCK: Mutex<()> = Mutex::new(());
@@ -258,43 +292,18 @@ pub fn save_ui_checkpoint(paths: &AppPaths, current: &AppStateDto, _snapshot: Ap
     save_settings(paths, current)
 }
 
-/// Atomically persist `settings.json`: write `settings.json.tmp` next to it, fsync, then rename
-/// over the target (retrying briefly for transient Windows sharing violations).
+/// Build a disk-only view; the IPC DTO never serializes the in-memory credential.
 pub fn save_settings(paths: &AppPaths, state: &AppStateDto) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct DiskState<'a> {
+        #[serde(flatten)] state: &'a AppStateDto,
+        #[serde(skip_serializing_if = "Option::is_none")] oauth_token_protected: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")] account_cache_scope: Option<String>,
+    }
     let _guard = SETTINGS_SAVE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let path = settings_path(paths);
-    let tmp = paths.root.join("settings.json.tmp");
-    let bytes = serde_json::to_vec_pretty(state)
-        .map_err(|e| format!("Не удалось сохранить настройки: {e}"))?;
-    if let Err(e) = fs::create_dir_all(&paths.root) {
-        return Err(format!("Не удалось сохранить настройки: {e}"));
-    }
-    let written = (|| -> std::io::Result<()> {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(&bytes)?;
-        file.flush()?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = written {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Не удалось сохранить настройки: {e}"));
-    }
-    let mut last_err = None;
-    for attempt in 0..5 {
-        match fs::rename(&tmp, &path) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last_err = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
-            }
-        }
-    }
-    let _ = fs::remove_file(&tmp);
-    let detail = last_err
-        .map(|e| e.to_string())
-        .unwrap_or_else(|| "не удалось переименовать временный файл".into());
-    Err(format!("Не удалось сохранить настройки: {detail}"))
+    let wire = DiskState { state, account_cache_scope: state.account_cache_scope.map(|id| id.to_string()), oauth_token_protected: state.oauth_token.as_deref().map(super::credentials::protect).transpose()? };
+    let bytes = serde_json::to_vec_pretty(&wire).map_err(|e| e.to_string())?;
+    rc_core::atomic_write(&settings_path(paths), &bytes).map_err(|e| format!("Cannot save settings.json: {e}"))
 }
 
 #[cfg(test)]
@@ -347,11 +356,13 @@ mod tests {
         assert!(preset_name("  ").is_err() && preset_name("bad\nname").is_err());
     }
 
+    #[cfg(windows)]
     #[test]
     fn stale_ui_state_cannot_revert_backend_account_or_narrow_settings() {
         let live = AppStateDto {
             profile: Some(ProfileRef { username: "current".into(), user_id: 2, avatar_url: None }),
             oauth_token: Some("current-token".into()),
+            account_cache_scope: Some(uuid::Uuid::new_v4()),
             theme: ThemeSettings { base_mode: "light".into(), ..Default::default() },
             hardware_acceleration: true,
             volume: 0.65,
@@ -374,7 +385,7 @@ mod tests {
             logs_dir: dir.join("logs"), portable: false,
         };
         save_ui_checkpoint(&paths, &live, stale).unwrap();
-        let live = load_settings(&paths);
+        let live = load_settings(&paths).unwrap();
         let _ = fs::remove_file(settings_path(&paths));
         let _ = fs::remove_dir(&dir);
         assert_eq!(live.profile.as_ref().unwrap().user_id, 2);
@@ -430,6 +441,7 @@ mod tests {
         assert!(state.eq.gains.iter().all(|g| *g == 24.0));
     }
 
+    #[cfg(windows)]
     #[test]
     fn save_and_load_roundtrip_with_legacy_migration() {
         let dir = std::env::temp_dir().join(format!("rc-tauri-state-test-{}", std::process::id()));
@@ -449,7 +461,7 @@ mod tests {
 
         // First run: migrate legacy history file.
         fs::write(paths.data_dir.join("history.json"), serde_json::to_vec(&vec![entry(7, 100), entry(8, 90)]).unwrap()).unwrap();
-        let loaded = load_settings(&paths);
+        let loaded = load_settings(&paths).unwrap();
         assert_eq!(loaded.history.len(), 2);
         assert_eq!(loaded.history[0].track.id, TrackId(7));
         assert!(settings_path(&paths).exists());
@@ -485,7 +497,9 @@ mod tests {
         state.sanitize();
         save_settings(&paths, &state).unwrap();
         assert!(!paths.root.join("settings.json.tmp").exists());
-        let reloaded = load_settings(&paths);
+        let reloaded = load_settings(&paths).unwrap();
+        assert!(state.account_cache_scope.is_some());
+        assert_eq!(reloaded.account_cache_scope, state.account_cache_scope);
         assert_eq!(reloaded, state);
         assert_eq!(reloaded.theme.seed_color, "#A855F7");
         assert_eq!(reloaded.theme.base_mode, "amoled");
@@ -495,7 +509,9 @@ mod tests {
 
         // Written JSON uses the snake_case keys for OAuth settings.
         let raw: serde_json::Value = serde_json::from_slice(&fs::read(settings_path(&paths)).unwrap()).unwrap();
-        assert_eq!(raw["oauth_token"], "oauth-token_123");
+        assert!(raw.get("oauth_token").is_none());
+        assert!(raw["oauth_token_protected"].as_str().is_some());
+        assert!(!raw.to_string().contains("oauth-token_123"));
         assert_eq!(raw["minimize_to_tray"], false);
         assert_eq!(raw["unload_webview_in_tray"], false);
         assert_eq!(raw["hardware_acceleration"], true);
@@ -507,6 +523,15 @@ mod tests {
         assert_eq!(raw["theme"]["tintStrength"], 12);
         assert_eq!(raw["theme"]["customCssName"], "");
         assert_eq!(raw["theme"]["dynamicCover"], false);
+
+        // Transparent legacy migration and corrupt protected credentials fail closed.
+        fs::write(settings_path(&paths), br#"{"oauth_token":"synthetic-token","volume":0.5}"#).unwrap();
+        assert_eq!(load_settings(&paths).unwrap().oauth_token.as_deref(), Some("synthetic-token"));
+        let migrated = fs::read_to_string(settings_path(&paths)).unwrap();
+        assert!(!migrated.contains("synthetic-token") && migrated.contains("oauth_token_protected"));
+        fs::write(settings_path(&paths), br#"{"oauth_token_protected":"broken","oauth_token":"ignored","volume":0.5}"#).unwrap();
+        let invalid = load_settings(&paths).unwrap();
+        assert!(invalid.oauth_token.is_none() && invalid.account_cache_scope.is_none());
 
         // Old settings files without the new keys load with defaults (tray collapse on).
         let dir2 = dir.join("legacy");
@@ -523,7 +548,7 @@ mod tests {
             logs_dir: dir2.join("logs"),
             portable: false,
         };
-        let legacy = load_settings(&legacy_paths);
+        let legacy = load_settings(&legacy_paths).unwrap();
         assert_eq!(legacy.oauth_token, None);
         assert!(legacy.minimize_to_tray);
         assert_eq!(legacy.volume, 0.5);

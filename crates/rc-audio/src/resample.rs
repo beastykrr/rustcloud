@@ -38,6 +38,14 @@ fn hermite(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
     ((c3 * t + c2) * t + c1) * t + c0
 }
 
+// The highest supported rate ratio is 192 kHz / 8 kHz. Keep a separate
+// resampler limit: standalone callers do not necessarily use StreamDecoder.
+const MAX_OUTPUT_PER_FRAME: usize = 24;
+
+fn bounded_step(in_rate: u32, out_rate: u32) -> f64 {
+    (in_rate as f64 / out_rate as f64).max(1.0 / MAX_OUTPUT_PER_FRAME as f64)
+}
+
 /// Stateful resampler converting a stream of stereo frames from `in_rate` to `out_rate`.
 pub struct StereoResampler {
     in_rate: u32,
@@ -61,7 +69,7 @@ impl StereoResampler {
         Self {
             in_rate,
             out_rate,
-            step: in_rate as f64 / out_rate as f64,
+            step: bounded_step(in_rate, out_rate),
             next_time: 0.0,
             hist: Vec::with_capacity(8),
             base: 0,
@@ -94,7 +102,7 @@ impl StereoResampler {
     pub fn reset(&mut self, in_rate: u32, out_rate: u32) {
         self.in_rate = in_rate.max(1);
         self.out_rate = out_rate.max(1);
-        self.step = self.in_rate as f64 / self.out_rate as f64;
+        self.step = bounded_step(self.in_rate, self.out_rate);
         self.next_time = 0.0;
         self.hist.clear();
         self.base = 0;
@@ -117,28 +125,47 @@ impl StereoResampler {
     /// Feed interleaved stereo input (`l, r, l, r, ...`). Appends produced frames to `out`.
     /// Non-finite input samples are zeroed.
     pub fn process_interleaved(&mut self, input: &[f32], out: &mut Vec<Frame>) {
-        let frames = input.len() / 2;
-        for i in 0..frames {
-            self.push_frame(Frame::new(input[i * 2], input[i * 2 + 1]), out);
-        }
+        self.process_interleaved_bounded(input, out, usize::MAX);
+    }
+
+    /// Like process_interleaved, but never grows the destination past max_len.
+    /// False means the packet did not fit and its partial output must be discarded.
+    pub fn process_interleaved_bounded(&mut self, input: &[f32], out: &mut Vec<Frame>, max_len: usize) -> bool {
+        out.len() <= max_len && input.as_chunks::<2>().0.iter().all(|lr| {
+            self.push_frame_bounded(Frame::new(lr[0], lr[1]), out, max_len)
+        })
     }
 
     /// Feed a single input frame and emit any output frames that became available.
     #[inline]
     pub fn push_frame(&mut self, frame: Frame, out: &mut Vec<Frame>) {
+        self.push_frame_bounded(frame, out, usize::MAX);
+    }
+
+    #[inline]
+    fn push_frame_bounded(&mut self, frame: Frame, out: &mut Vec<Frame>, max_len: usize) -> bool {
         let frame = frame.lerp_sanitize();
         let frame = if self.bypass() {
+            if out.len() == max_len {
+                return false;
+            }
             self.in_frames += 1;
             self.out_frames += 1;
             out.push(frame);
-            return;
+            return true;
         } else {
             frame
         };
         self.hist.push(frame);
         let last = self.base + self.hist.len() as i64 - 1;
         self.in_frames += 1;
-        while (self.next_time.floor() as i64) + 2 <= last {
+        for _ in 0..MAX_OUTPUT_PER_FRAME {
+            if (self.next_time.floor() as i64) + 2 > last {
+                break;
+            }
+            if out.len() == max_len {
+                return false;
+            }
             let i = self.next_time.floor() as i64;
             let t = (self.next_time - i as f64) as f32;
             let p0 = self.frame_at(i - 1);
@@ -159,6 +186,7 @@ impl StereoResampler {
             self.hist.remove(0);
             self.base += 1;
         }
+        true
     }
 
     /// Drain tail output by repeating the final input frame. Call at end of stream.
@@ -184,7 +212,10 @@ impl StereoResampler {
             self.base += 1;
         }
         let last_idx = self.base + self.hist.len() as i64 - 1;
-        while (self.next_time.floor() as i64) + 2 <= last_idx {
+        for _ in 0..MAX_OUTPUT_PER_FRAME {
+            if (self.next_time.floor() as i64) + 2 > last_idx {
+                break;
+            }
             let i = self.next_time.floor() as i64;
             let t = (self.next_time - i as f64) as f32;
             let p0 = self.frame_at(i - 1);
@@ -203,7 +234,7 @@ impl StereoResampler {
 /// Convenience one-shot helper for tests and small buffers. Returns interleaved stereo.
 pub fn resample_interleaved(input: &[f32], in_rate: u32, out_rate: u32) -> Vec<f32> {
     let mut rs = StereoResampler::new(in_rate, out_rate);
-    let mut out = Vec::with_capacity((input.len() / 2) * out_rate as usize / in_rate.max(1) as usize + 8);
+    let mut out = Vec::new(); // Never preallocate from unchecked caller-provided rates.
     rs.process_interleaved(input, &mut out);
     rs.flush(&mut out);
     let mut inter = Vec::with_capacity(out.len() * 2);
@@ -218,6 +249,26 @@ pub fn resample_interleaved(input: &[f32], in_rate: u32, out_rate: u32) -> Vec<f
 mod tests {
     use super::*;
     use std::f32::consts::TAU;
+
+    #[test]
+    fn upsampling_is_bounded_per_frame_and_per_packet() {
+        let mut resampler = StereoResampler::new(1, 48_000);
+        let mut out = Vec::new();
+        for reset in [false, true] {
+            if reset { resampler.reset(1, u32::MAX); }
+            for _ in 0..16 {
+                let before = out.len();
+                resampler.push_frame(Frame::new(0.0, 0.0), &mut out);
+                assert!(out.len() - before <= MAX_OUTPUT_PER_FRAME);
+            }
+        }
+        for (src, dst) in [(8_000, 192_000), (44_100, 44_100)] {
+            resampler.reset(src, dst);
+            out.clear();
+            assert!(!resampler.process_interleaved_bounded(&[0.0; 128], &mut out, 8));
+            assert_eq!(out.len(), 8);
+        }
+    }
 
     fn sine_interleaved(rate: u32, freq: f32, seconds: f32, amp: f32) -> Vec<f32> {
         let n = (rate as f32 * seconds) as usize;

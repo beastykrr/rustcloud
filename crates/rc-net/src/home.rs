@@ -337,15 +337,16 @@ impl SoundCloudClient {
             }
             if needs_auth && token.is_none() { return Err(NetError::Auth); }
             let endpoint = format!("{API_BASE}{path}");
-            let uri = Self::with_client_id(&endpoint, if cid.is_empty() { super::FALLBACK_CLIENT_ID } else { &cid });
+            let uri = Self::with_client_id(super::api_url(&endpoint)?, if cid.is_empty() { super::FALLBACK_CLIENT_ID } else { &cid });
             let mut req = self.agent.get(&uri).header("User-Agent", super::USER_AGENT).header("Accept", "application/json");
             // These endpoints are optional and public fallback requests must still work when
             // the configured token is invalid. Attach it only to the authenticated endpoints.
             if needs_auth {
-                if let Some(t) = &token { req = req.header("Authorization", &format!("OAuth {t}")); }
+                if let Some(t) = &token { req = req.header("Authorization", &format!("OAuth {}",t.as_str())); }
             }
             let mut resp = req.config().timeout_global(Some(remaining.min(Duration::from_secs(5)))).build().call()?;
-            let text = resp.body_mut().with_config().limit(4 * 1024 * 1024).read_to_string()
+            if !resp.status().is_success() { return Err(NetError::Network(format!("HTTP {}", resp.status()))); }
+            let text = resp.body_mut().with_config().limit(super::MAX_META_BODY).read_to_string()
                 .map_err(|_| NetError::Network("Could not read Home metadata".into()))?;
             serde_json::from_str(&text).map_err(|_| NetError::Parse("Invalid Home metadata".into()))
         })

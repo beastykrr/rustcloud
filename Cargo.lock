@@ -4310,6 +4310,7 @@ dependencies = [
  "thiserror 2.0.24",
  "ureq",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -4548,7 +4549,9 @@ dependencies = [
 name = "rustcloud-tauri"
 version = "0.1.0"
 dependencies = [
+ "base64 0.21.7",
  "image",
+ "libc",
  "parking_lot 0.13.0",
  "rc-audio",
  "rc-cache",
@@ -4559,9 +4562,13 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "tempfile",
  "url",
+ "uuid",
  "webview2-com",
  "windows-core",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

@@ -17,6 +17,10 @@
 //! - `snipped: true` marks a 30-second preview; `format.protocol == "*-encrypted-hls"` marks DRM.
 
 mod home;
+mod policy;
+pub use policy::validate_api_v2_url;
+use policy::{media_reference, parse_media_url, small_cdn_url};
+use zeroize::Zeroizing;
 pub use home::{HomeFeed, HomeMix, HomeShelf};
 
 use std::path::{Path, PathBuf};
@@ -43,6 +47,9 @@ pub const PAGE_DELAY: Duration = Duration::from_millis(120);
 pub const HYDRATE_BATCH: usize = 50;
 /// Number of bars produced by `track_waveform`.
 pub const WAVEFORM_BARS: usize = 120;
+pub const MAX_META_BODY: u64 = 4 * 1024 * 1024;
+pub const MAX_CDN_SMALL_BODY: u64 = 8 * 1024 * 1024;
+pub const MAX_MEDIA_BODY: u64 = 64 * 1024 * 1024;
 const HOME: &str = "https://soundcloud.com/";
 const ASSET_PREFIX: &str = "https://a-v2.sndcdn.com/assets/";
 /// Last-resort public client id observed in the wild; discovery is attempted first.
@@ -181,19 +188,17 @@ fn parse_extinf_duration(line: &str) -> Option<f64> {
     dur.parse::<f64>().ok().filter(|d| d.is_finite() && *d >= 0.0)
 }
 
-fn resolve_url(base: &str, reference: &str) -> Result<String, NetError> {
-    if reference.starts_with("http://") || reference.starts_with("https://") {
-        return Ok(reference.to_string());
-    }
-    let base_url = url::Url::parse(base).map_err(|e| NetError::Parse(format!("bad base url: {e}")))?;
-    base_url
-        .join(reference)
-        .map(|u| u.to_string())
-        .map_err(|e| NetError::Parse(format!("bad relative url: {e}")))
+fn api_url(raw: &str) -> Result<&str, NetError> {
+    validate_api_v2_url(raw).then_some(raw).ok_or_else(|| NetError::Parse("invalid API origin".into()))
+}
+
+fn next_href(v: &Value) -> Option<String> {
+    v["next_href"].as_str().filter(|url| validate_api_v2_url(url)).map(str::to_owned)
 }
 
 /// Parse an HLS media playlist (the format SoundCloud serves for `aac_*` renditions).
 pub fn parse_m3u8(base_url: &str, text: &str) -> Result<ParsedPlaylist, NetError> {
+    let origin = parse_media_url(base_url)?;
     let mut out = ParsedPlaylist::default();
     let mut pending_duration_ms: Option<u64> = None;
     let mut cursor_ms = 0u64;
@@ -209,7 +214,7 @@ pub fn parse_m3u8(base_url: &str, text: &str) -> Result<ParsedPlaylist, NetError
         }
         if line.starts_with("#EXT-X-MAP:") {
             if let Some(uri) = attribute_uri(line) {
-                out.init = Some(resolve_url(base_url, &uri)?);
+                out.init = Some(media_reference(&origin, &uri, &origin)?.into());
             }
             continue;
         }
@@ -225,16 +230,16 @@ pub fn parse_m3u8(base_url: &str, text: &str) -> Result<ParsedPlaylist, NetError
         }
         if line.starts_with("#EXTINF:") {
             let dur = parse_extinf_duration(line).ok_or_else(|| NetError::Parse(format!("bad EXTINF: {line}")))?;
-            pending_duration_ms = Some((dur * 1000.0).round() as u64);
+            pending_duration_ms = Some((dur.min(86_400.0) * 1000.0).round() as u64);
             continue;
         }
         if line.starts_with('#') {
             continue;
         }
         let dur = pending_duration_ms.take().unwrap_or(0);
-        let url = resolve_url(base_url, line)?;
+        let url = media_reference(&origin, line, &origin)?.into();
         out.segments.push(HlsSegment { url, duration_ms: dur, start_ms: cursor_ms });
-        cursor_ms += dur;
+        cursor_ms = cursor_ms.saturating_add(dur);
     }
     if !saw_header {
         return Err(NetError::Parse("missing #EXTM3U header".into()));
@@ -423,7 +428,7 @@ pub fn parse_playlist_page(v: &Value) -> Page<Playlist> {
         .as_array()
         .map(|a| a.iter().filter(|p| p["id"].is_u64()).map(parse_playlist).collect())
         .unwrap_or_default();
-    Page { items, next: v["next_href"].as_str().map(str::to_string) }
+    Page { items, next: next_href(v) }
 }
 
 /// Parse `/users/{id}/playlist_likes`: items are `{"kind":"playlist_like","playlist":{...}}` (bare playlists tolerated).
@@ -445,7 +450,7 @@ pub fn parse_playlist_likes_page(v: &Value) -> Page<Playlist> {
                 .collect()
         })
         .unwrap_or_default();
-    Page { items, next: v["next_href"].as_str().map(str::to_string) }
+    Page { items, next: next_href(v) }
 }
 
 /// Tag playlists by their source and deduplicate by id (first occurrence wins: own > liked > album).
@@ -557,53 +562,35 @@ pub fn parse_comment(v: &Value) -> Comment {
 
 /// Parse a `/tracks/{id}/comments` page (`threaded=1&filter_replies=0`).
 pub fn parse_comments_page_for_track(v: &Value, track_author_id: Option<u64>) -> CommentsPage {
-    let mut comments = Vec::new();
+    // A single page-wide work/output budget, including malformed nodes. The stack holds
+    // iterators rather than cloning every pending sibling (and its parent's name).
+    let mut comments: Vec<Comment> = Vec::new();
     if let Some(items) = v["collection"].as_array() {
-        for item in items {
-            let comment = parse_comment_for_track(item, track_author_id);
-            if comment.id == 0 {
-                continue;
+        let mut stack = vec![(items.iter(), None::<usize>)];
+        let mut remaining = MAX_ITEMS;
+        while remaining > 0 {
+            let Some((it, parent)) = stack.last_mut() else { break; };
+            let Some(node) = it.next() else { stack.pop(); continue; };
+            remaining -= 1;
+            let mut comment = parse_comment_for_track(node, track_author_id);
+            if comment.id == 0 { continue; }
+            if let Some(i) = *parent {
+                let p = &comments[i];
+                if comment.id == p.id { continue; }
+                comment.parent_id.get_or_insert(p.id);
+                comment.reply_to.get_or_insert_with(|| p.username.clone());
+                comment.is_reply = true;
             }
-            let parent_id = comment.id;
-            let parent_name = comment.username.clone();
+            let index = comments.len();
             comments.push(comment);
-            if let Some(replies) = item.get("replies").and_then(|r| r.as_array()) {
-                let mut queue: Vec<(&Value, u64, String)> = replies
-                    .iter()
-                    .map(|r| (r, parent_id, parent_name.clone()))
-                    .collect();
-                let mut guard = 0usize;
-                while let Some((rv, pid, pname)) = queue.pop() {
-                    guard += 1;
-                    if guard > 5000 {
-                        break;
-                    }
-                    let mut reply = parse_comment_for_track(rv, track_author_id);
-                    if reply.id == 0 || reply.id == pid {
-                        continue;
-                    }
-                    if reply.parent_id.is_none() {
-                        reply.parent_id = Some(pid);
-                    }
-                    if reply.reply_to.is_none() {
-                        reply.reply_to = Some(pname.clone());
-                    }
-                    reply.is_reply = true;
-                    let rid = reply.id;
-                    let rname = reply.username.clone();
-                    comments.push(reply);
-                    if let Some(nested) = rv.get("replies").and_then(|r| r.as_array()) {
-                        for child in nested {
-                            queue.push((child, rid, rname.clone()));
-                        }
-                    }
-                }
+            if let Some(replies) = node.get("replies").and_then(Value::as_array) {
+                stack.push((replies.iter(), Some(index)));
             }
         }
     }
     CommentsPage {
         comments,
-        next_href: v["next_href"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+        next_href: next_href(v),
     }
 }
 
@@ -697,16 +684,48 @@ where
 
 pub struct SoundCloudClient {
     agent: ureq::Agent,
+    media_agent: ureq::Agent,
+    // A loopback transport for unit tests; public API validation still precedes rewriting.
+    #[cfg(test)]
+    test_api: Option<String>,
     client_id: RwLock<String>,
     refresh_lock: Mutex<()>,
-    /// Optional SoundCloud OAuth token; when present every API request carries
-    /// `Authorization: OAuth <token>`.
-    oauth_token: RwLock<Option<String>>,
-    /// Set once SoundCloud answers 401 to the attached token. The stale token stops being sent
-    /// so anonymous endpoints (search, tracks, streams) keep working until the app clears it.
-    oauth_rejected: AtomicBool,
+    // Token, generation and rejection state share a lock so a late response can never
+    // invalidate a subsequently installed credential (even if its text is unchanged).
+    oauth: RwLock<OAuthState>,
     cache_path: Option<PathBuf>,
     last_discovery_failed: AtomicBool,
+}
+
+#[derive(Default)]
+struct OAuthState {
+    token: Option<Zeroizing<String>>,
+    generation: u64,
+    rejected: bool,
+}
+
+struct OAuthSnapshot {
+    token: Zeroizing<String>,
+    generation: u64,
+}
+
+impl OAuthSnapshot {
+    fn as_str(&self) -> &str {
+        self.token.as_str()
+    }
+}
+
+impl OAuthState {
+    fn active(&self) -> Option<OAuthSnapshot> {
+        if self.rejected { return None; }
+        Some(OAuthSnapshot { token: self.token.as_ref()?.clone(), generation: self.generation })
+    }
+
+    fn replace(&mut self, token: Option<Zeroizing<String>>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.token = token;
+        self.rejected = false;
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -732,12 +751,18 @@ impl SoundCloudClient {
         use ureq::tls::{TlsConfig, TlsProvider};
         // The workspace builds `ureq` without its default rustls feature and with `native-tls`;
         // the agent must explicitly select that provider or every https:// call fails.
-        let config = ureq::Agent::config_builder()
+        let config = || ureq::Agent::config_builder()
             .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).build())
+            .https_only(true)
+            .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(30)))
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .build();
-        let agent = ureq::Agent::new_with_config(config);
+            .timeout_connect(Some(Duration::from_secs(10)));
+        // Resolve media ourselves and connect only to the exact checked public addresses.
+        // An implicit HTTP proxy would resolve the target separately and defeat that invariant.
+        let media_config = config().proxy(None).build();
+        let media_agent = ureq::Agent::with_parts(media_config,
+            ureq::unversioned::transport::DefaultConnector::default(), policy::PublicResolver::default());
+        let agent = ureq::Agent::new_with_config(config().build());
         let cache_path = cache_dir.map(|d| d.join(CLIENT_ID_FILE));
         let cached = cache_path
             .as_ref()
@@ -746,50 +771,79 @@ impl SoundCloudClient {
             .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_alphanumeric()));
         Self {
             agent,
+            media_agent,
+            #[cfg(test)] test_api: None,
             client_id: RwLock::new(cached.unwrap_or_default()),
             refresh_lock: Mutex::new(()),
-            oauth_token: RwLock::new(None),
-            oauth_rejected: AtomicBool::new(false),
+            oauth: RwLock::new(OAuthState::default()),
             cache_path,
             last_discovery_failed: AtomicBool::new(false),
         }
     }
 
     pub fn set_token(&self, token: Option<String>) {
-        *self.oauth_token.write() = token.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
-        self.oauth_rejected.store(false, Ordering::Relaxed);
+        // Both the incoming buffer (if trimmed) and the replaced stored token are wiped on drop.
+        let token = token.map(Zeroizing::new).and_then(|t| {
+            let trimmed = t.trim();
+            if trimmed.is_empty() { None } else if trimmed.len() == t.len() { Some(t) }
+            else { Some(Zeroizing::new(trimmed.to_owned())) }
+        });
+        self.oauth.write().replace(token);
     }
 
-    /// Token that is still eligible to be attached to requests.
-    fn active_token(&self) -> Option<String> {
-        if self.oauth_rejected.load(Ordering::Relaxed) {
-            None
+    /// Token snapshot that is eligible to authenticate exactly this request.
+    fn active_token(&self) -> Option<OAuthSnapshot> {
+        self.oauth.read().active()
+    }
+
+    /// A delayed response must not reject a new login, including a new login using the same token.
+    fn reject_token(&self, expected: &OAuthSnapshot) -> NetError {
+        let mut state = self.oauth.write();
+        if state.generation == expected.generation && state.token.is_some() {
+            state.rejected = true;
+            NetError::TokenRejected
         } else {
-            self.oauth_token.read().clone()
+            NetError::Auth
         }
     }
 
-    fn mark_token_rejected(&self) {
-        self.oauth_rejected.store(true, Ordering::Relaxed);
+    /// One atomic credential snapshot for account-scoped caches (generation, active, rejected).
+    pub fn credential_state(&self) -> (u64, bool, bool) {
+        let state = self.oauth.read();
+        (state.generation, state.token.is_some() && !state.rejected, state.token.is_some() && state.rejected)
+    }
+
+    pub fn token_rejected(&self) -> bool {
+        self.rejected_token_generation().is_some()
+    }
+
+    /// Generation of the currently rejected credential, not of a past request/account.
+    pub fn rejected_token_generation(&self) -> Option<u64> {
+        let state = self.oauth.read();
+        (state.rejected && state.token.is_some()).then_some(state.generation)
+    }
+
+    /// Atomically remove only the rejected credential the caller observed.
+    pub fn clear_if_rejected(&self, generation: u64) -> bool {
+        let mut state = self.oauth.write();
+        if state.generation != generation || !state.rejected || state.token.is_none() {
+            return false;
+        }
+        state.replace(None);
+        true
     }
 
     pub fn has_token(&self) -> bool {
-        self.active_token().is_some()
+        self.credential_state().1
     }
 
     pub fn oauth_token(&self) -> Option<String> {
-        self.oauth_token.read().clone()
+        self.oauth.read().token.as_ref().map(|t| t.as_str().to_owned())
     }
 
-    fn require_token(&self) -> Result<String, NetError> {
-        if let Some(token) = self.active_token() {
-            return Ok(token);
-        }
-        if self.oauth_rejected.load(Ordering::Relaxed) {
-            Err(NetError::TokenRejected)
-        } else {
-            Err(NetError::Auth)
-        }
+    fn require_token(&self) -> Result<OAuthSnapshot, NetError> {
+        let state = self.oauth.read();
+        state.active().ok_or(if state.rejected { NetError::TokenRejected } else { NetError::Auth })
     }
 
     pub fn cached_client_id(&self) -> String {
@@ -849,7 +903,7 @@ impl SoundCloudClient {
         if !resp.status().is_success() {
             return Err(NetError::Network(format!("HTTP {status}")));
         }
-        resp.body_mut().read_to_string().map_err(|e| NetError::Network(e.to_string()))
+        resp.body_mut().with_config().limit(MAX_META_BODY).read_to_string().map_err(|e| NetError::Network(e.to_string()))
     }
 
     fn with_client_id(url: &str, cid: &str) -> String {
@@ -860,46 +914,58 @@ impl SoundCloudClient {
         format!("{url}{sep}client_id={cid}")
     }
 
-    /// GET a JSON document with client_id injection and one transparent retry after refreshing
-    /// the client id on 401/403.
-    ///
-    /// When an OAuth token is configured it is always sent as `Authorization: OAuth <token>`.
-    /// A 401 while a token is attached is reported as [`NetError::TokenRejected`] and does not
-    /// rotate the anonymous `client_id`; `oauth = true` additionally requires a token.
+    fn api_transport<'a>(&self, url: &'a str) -> Result<std::borrow::Cow<'a, str>, NetError> {
+        api_url(url)?;
+        #[cfg(test)]
+        if let Some(base) = &self.test_api {
+            return Ok(url.replacen(API_BASE, base, 1).into());
+        }
+        Ok(url.into())
+    }
+
+    #[cfg(test)]
+    fn route_test_api(&mut self, addr: std::net::SocketAddr) {
+        assert!(addr.ip().is_loopback());
+        self.test_api = Some(format!("http://{addr}"));
+        self.agent = ureq::Agent::new_with_config(ureq::Agent::config_builder().proxy(None).max_redirects(0).build());
+    }
+
+    /// Public JSON is anonymous. Required-auth requests may send a token only to the API.
     pub fn get_json(&self, url: &str, oauth: bool) -> Result<Value, NetError> {
+        self.get_api_json(url, oauth, oauth)
+    }
+
+    /// Private libraries and track metadata optionally include viewer-specific information.
+    fn get_viewer_json(&self, url: &str) -> Result<Value, NetError> {
+        self.get_api_json(url, false, true)
+    }
+
+    fn get_api_json(&self, url: &str, oauth: bool, allow_token: bool) -> Result<Value, NetError> {
+        let url = self.api_transport(url)?;
         let mut attempted_refresh = false;
+        // Take the snapshot once. Retrying an operation must never silently adopt a new account.
+        let mut token = if oauth { Some(self.require_token()?) }
+            else if allow_token { self.active_token() } else { None };
         loop {
             let cid = self.client_id()?;
-            let full = Self::with_client_id(url, &cid);
+            let full = Self::with_client_id(&url, &cid);
             let mut req = self.agent.get(&full).header("User-Agent", USER_AGENT).header("Accept", "application/json");
-            let token = self.active_token();
-            if token.is_none() && oauth {
-                return Err(if self.oauth_rejected.load(Ordering::Relaxed) {
-                    NetError::TokenRejected
-                } else {
-                    NetError::Auth
-                });
-            }
             if let Some(token) = &token {
-                req = req.header("Authorization", &format!("OAuth {token}"));
+                req = req.header("Authorization", &format!("OAuth {}", token.as_str()));
             }
             let result = req.call();
             match result {
                 Ok(mut resp) => {
-                    if resp.status() == 429 {
-                        return Err(NetError::RateLimited);
-                    }
-                    let text = resp.body_mut().read_to_string().map_err(|e| NetError::Network(e.to_string()))?;
+                    if !resp.status().is_success() { return Err(NetError::Network(format!("HTTP {}", resp.status()))); }
+                    let text = resp.body_mut().with_config().limit(MAX_META_BODY).read_to_string().map_err(|e| NetError::Network(e.to_string()))?;
                     return serde_json::from_str(&text).map_err(|e| NetError::Parse(format!("bad JSON: {e}")));
                 }
                 Err(ureq::Error::StatusCode(401)) => {
-                    if token.is_some() {
-                        self.mark_token_rejected();
-                        if oauth {
-                            return Err(NetError::TokenRejected);
-                        }
-                        // Public endpoint: retry anonymously so search/playback keep working
-                        // while the UI reports the expired token.
+                    if let Some(snapshot) = token.take() {
+                        let err = self.reject_token(&snapshot);
+                        if oauth || err != NetError::TokenRejected { return Err(err); }
+                        // Retry strictly without a token; a concurrently installed one is
+                        // never used by an already-started request.
                         continue;
                     }
                     if attempted_refresh {
@@ -923,16 +989,10 @@ impl SoundCloudClient {
     /// POST a JSON body (OAuth token attached when present). Reads a JSON response, tolerating
     /// an empty body. Non-2xx responses become typed errors.
     fn post_json(&self, url: &str, body: &Value, require_auth: bool) -> Result<Value, NetError> {
-        let token = self.active_token();
-        if require_auth && token.is_none() {
-            return Err(if self.oauth_rejected.load(Ordering::Relaxed) {
-                NetError::TokenRejected
-            } else {
-                NetError::Auth
-            });
-        }
+        let url = self.api_transport(url)?;
+        let token = if require_auth { Some(self.require_token()?) } else { self.active_token() };
         let cid = self.client_id()?;
-        let full = Self::with_client_id(url, &cid);
+        let full = Self::with_client_id(&url, &cid);
         let mut req = self
             .agent
             .post(&full)
@@ -940,25 +1000,19 @@ impl SoundCloudClient {
             .header("Accept", "application/json")
             .header("Content-Type", "application/json");
         if let Some(token) = &token {
-            req = req.header("Authorization", &format!("OAuth {token}"));
+            req = req.header("Authorization", &format!("OAuth {}", token.as_str()));
         }
         match req.send_json(body) {
             Ok(mut resp) => {
-                let text = resp.body_mut().read_to_string().map_err(|e| NetError::Network(e.to_string()))?;
+                if !resp.status().is_success() { return Err(NetError::Network(format!("HTTP {}", resp.status()))); }
+                let text = resp.body_mut().with_config().limit(MAX_META_BODY).read_to_string().map_err(|e| NetError::Network(e.to_string()))?;
                 if text.trim().is_empty() {
                     return Ok(Value::Null);
                 }
                 serde_json::from_str(&text).map_err(|e| NetError::Parse(format!("bad JSON: {e}")))
             }
             Err(ureq::Error::StatusCode(401)) => {
-                if token.is_some() {
-                    self.mark_token_rejected();
-                    Err(NetError::TokenRejected)
-                } else if self.oauth_rejected.load(Ordering::Relaxed) {
-                    Err(NetError::TokenRejected)
-                } else {
-                    Err(NetError::Auth)
-                }
+                Err(token.as_ref().map_or(NetError::Auth, |t| self.reject_token(t)))
             }
             Err(ureq::Error::StatusCode(403)) => Err(NetError::Auth),
             Err(ureq::Error::StatusCode(code @ (400 | 422))) => {
@@ -970,10 +1024,11 @@ impl SoundCloudClient {
 
     /// PUT / DELETE an authenticated endpoint without a body (likes).
     fn send_auth_method(&self, method: &str, url: &str) -> Result<(), NetError> {
+        let url = self.api_transport(url)?;
         let token = self.require_token()?;
         let cid = self.client_id()?;
-        let full = Self::with_client_id(url, &cid);
-        let auth = format!("OAuth {token}");
+        let full = Self::with_client_id(&url, &cid);
+        let auth = format!("OAuth {}", token.as_str());
         let result = match method {
             "PUT" => self
                 .agent
@@ -992,10 +1047,10 @@ impl SoundCloudClient {
             _ => return Err(NetError::Parse(format!("unsupported HTTP method {method}"))),
         };
         match result {
-            Ok(_) => Ok(()),
+            Ok(resp) if resp.status().is_success() => Ok(()),
+            Ok(resp) => Err(NetError::Network(format!("HTTP {}", resp.status()))),
             Err(ureq::Error::StatusCode(401)) => {
-                self.mark_token_rejected();
-                Err(NetError::TokenRejected)
+                Err(self.reject_token(&token))
             }
             Err(ureq::Error::StatusCode(403)) => Err(NetError::Auth),
             Err(e) => Err(e.into()),
@@ -1020,7 +1075,7 @@ impl SoundCloudClient {
 
     pub fn search_tracks(&self, query: &str, limit: u32, next: Option<&str>) -> Result<Page<Track>, NetError> {
         let url = match next {
-            Some(n) => n.to_string(),
+            Some(n) => api_url(n)?.to_owned(),
             None => format!(
                 "{API_BASE}/search/tracks?q={}&limit={}&linked_partitioning=1",
                 urlencode(query),
@@ -1039,7 +1094,7 @@ impl SoundCloudClient {
         );
         let v = self.get_json(&url, false)?;
         let items = v["collection"].as_array().map(|a| a.iter().map(parse_playlist).collect()).unwrap_or_default();
-        Ok(Page { items, next: v["next_href"].as_str().map(str::to_string) })
+        Ok(Page { items, next: next_href(&v) })
     }
 
     pub fn search_users(&self, query: &str, limit: u32) -> Result<Page<User>, NetError> {
@@ -1050,16 +1105,16 @@ impl SoundCloudClient {
         );
         let v = self.get_json(&url, false)?;
         let items = v["collection"].as_array().map(|a| a.iter().map(parse_user).collect()).unwrap_or_default();
-        Ok(Page { items, next: v["next_href"].as_str().map(str::to_string) })
+        Ok(Page { items, next: next_href(&v) })
     }
 
     pub fn track(&self, id: TrackId) -> Result<Track, NetError> {
-        let v = self.get_json(&format!("{API_BASE}/tracks/{}", id.0), false)?;
+        let v = self.get_viewer_json(&format!("{API_BASE}/tracks/{}", id.0))?;
         Ok(parse_track(&v))
     }
 
     pub fn playlist(&self, id: PlaylistId) -> Result<Playlist, NetError> {
-        let v = self.get_json(&format!("{API_BASE}/playlists/{}", id.0), false)?;
+        let v = self.get_viewer_json(&format!("{API_BASE}/playlists/{}", id.0))?;
         Ok(parse_playlist(&v))
     }
 
@@ -1070,11 +1125,10 @@ impl SoundCloudClient {
 
     fn user_collection(&self, user_id: UserId, kind: &str, next: Option<&str>) -> Result<Page<Track>, NetError> {
         let url = match next {
-            Some(n) if n.starts_with("https://api-v2.soundcloud.com/") => n.to_string(),
-            Some(_) => return Err(NetError::Parse("invalid pagination origin".into())),
+            Some(n) => api_url(n)?.to_owned(),
             None => format!("{API_BASE}/users/{}/{kind}?limit=50&linked_partitioning=1", user_id.0),
         };
-        let v = self.get_json(&url, false)?;
+        let v = self.get_viewer_json(&url)?;
         Ok(parse_track_page(&v))
     }
 
@@ -1096,19 +1150,19 @@ impl SoundCloudClient {
 
     pub fn user_playlists(&self, user_id: UserId, next: Option<&str>) -> Result<Page<Playlist>, NetError> {
         let url = match next {
-            Some(n) => n.to_string(),
+            Some(n) => api_url(n)?.to_owned(),
             None => format!("{API_BASE}/users/{}/playlists?limit=50&linked_partitioning=1", user_id.0),
         };
-        let v = self.get_json(&url, false)?;
+        let v = self.get_viewer_json(&url)?;
         Ok(parse_playlist_page(&v))
     }
 
     fn user_likes_page(&self, user_id: UserId, next: Option<&str>) -> Result<Page<Track>, NetError> {
         let url = match next {
-            Some(n) => n.to_string(),
+            Some(n) => api_url(n)?.to_owned(),
             None => format!("{API_BASE}/users/{}/track_likes?limit=200&linked_partitioning=1", user_id.0),
         };
-        let v = self.get_json(&url, false)?;
+        let v = self.get_viewer_json(&url)?;
         Ok(parse_track_page(&v))
     }
 
@@ -1127,11 +1181,10 @@ impl SoundCloudClient {
 
     fn playlist_page(&self, path: &str, next: Option<&str>) -> Result<Page<Playlist>, NetError> {
         let url = match next {
-            Some(n) if n.starts_with("https://api-v2.soundcloud.com/") => n.to_string(),
-            Some(_) => return Err(NetError::Parse("invalid pagination origin".into())),
+            Some(n) => api_url(n)?.to_owned(),
             None => format!("{API_BASE}{path}"),
         };
-        let v = self.get_json(&url, false)?;
+        let v = self.get_viewer_json(&url)?;
         Ok(parse_playlist_page(&v))
     }
 
@@ -1147,10 +1200,10 @@ impl SoundCloudClient {
 
     fn playlist_likes_page(&self, user_id: UserId, next: Option<&str>) -> Result<Page<Playlist>, NetError> {
         let url = match next {
-            Some(n) => n.to_string(),
+            Some(n) => api_url(n)?.to_owned(),
             None => format!("{API_BASE}/users/{}/playlist_likes?limit=50&linked_partitioning=1", user_id.0),
         };
-        let v = self.get_json(&url, false)?;
+        let v = self.get_viewer_json(&url)?;
         Ok(parse_playlist_likes_page(&v))
     }
 
@@ -1177,7 +1230,7 @@ impl SoundCloudClient {
         for chunk in ids.chunks(HYDRATE_BATCH) {
             let joined = chunk.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
             let url = format!("{API_BASE}/tracks?ids={joined}");
-            match self.get_json(&url, false) {
+            match self.get_viewer_json(&url) {
                 Ok(v) => {
                     if let Some(arr) = v.as_array() {
                         for item in arr {
@@ -1201,7 +1254,7 @@ impl SoundCloudClient {
 
     /// Playlist with stub tracks hydrated through batched `GET /tracks?ids=...`, order preserved.
     pub fn playlist_hydrated(&self, id: PlaylistId) -> Result<Playlist, NetError> {
-        let v = self.get_json(&format!("{API_BASE}/playlists/{}", id.0), false)?;
+        let v = self.get_viewer_json(&format!("{API_BASE}/playlists/{}", id.0))?;
         let mut playlist = parse_playlist(&v);
         let raw_tracks = v["tracks"].as_array().cloned().unwrap_or_default();
         let stub_ids: Vec<u64> = raw_tracks
@@ -1276,7 +1329,7 @@ impl SoundCloudClient {
             .as_array()
             .map(|a| a.iter().map(parse_user).filter(|u| u.id.0 != 0).collect())
             .unwrap_or_default();
-        Ok(Page { items, next: v["next_href"].as_str().map(str::to_string) })
+        Ok(Page { items, next: next_href(&v) })
     }
 
     /// Public trending charts (`kind=trending`, all-music genre).
@@ -1307,7 +1360,7 @@ impl SoundCloudClient {
     /// `GET /stream?limit=50&linked_partitioning=1` — the authenticated user's feed.
     pub fn stream_feed(&self, next: Option<&str>) -> Result<Page<Track>, NetError> {
         let url = match next {
-            Some(n) => n.to_string(),
+            Some(n) => api_url(n)?.to_owned(),
             None => format!("{API_BASE}/stream?limit=50&linked_partitioning=1"),
         };
         let v = self.get_json(&url, true)?;
@@ -1359,7 +1412,7 @@ impl SoundCloudClient {
             let rows = page["collection"].as_array().or_else(|| page.as_array()).ok_or_else(|| NetError::Parse("invalid repost list".into()))?;
             if rows.iter().any(|r| r["track"]["id"].as_u64().or_else(|| r["track_id"].as_u64()).or_else(|| r["id"].as_u64()) == Some(track.0)) { return Ok(true); }
             let Some(next) = page["next_href"].as_str() else { return Ok(false); };
-            if !next.starts_with("https://api-v2.soundcloud.com/") { return Err(NetError::Parse("invalid repost cursor".into())); }
+            if !validate_api_v2_url(next) { return Err(NetError::Parse("invalid repost cursor".into())); }
             url = next.to_owned();
             std::thread::sleep(PAGE_DELAY);
         }
@@ -1393,7 +1446,7 @@ impl SoundCloudClient {
     /// One page (50) of track comments, threaded with replies, cursor = previous `next_href`.
     pub fn track_comments(&self, track_id: TrackId, cursor: Option<&str>) -> Result<CommentsPage, NetError> {
         let url = match cursor.map(str::trim).filter(|c| !c.is_empty()) {
-            Some(c) if c.starts_with("https://api-v2.soundcloud.com/") => c.to_string(),
+            Some(c) if validate_api_v2_url(c) => c.to_string(),
             Some(c) if c.contains("://") => return Err(NetError::Parse("invalid comment cursor".into())),
             Some(c) => format!(
                 "{API_BASE}/tracks/{}/comments?limit=50&threaded=1&filter_replies=0&linked_partitioning=1&cursor={}",
@@ -1444,7 +1497,10 @@ impl SoundCloudClient {
 
     /// Download the waveform JSON and reduce its `samples` to `bars` values `0..=100`.
     pub fn track_waveform(&self, waveform_url: &str, bars: usize) -> Result<Vec<u8>, NetError> {
-        let text = self.get_text(waveform_url)?;
+        let url = small_cdn_url(waveform_url, false)?;
+        let (_, mut resp) = self.get_media(&url, false)?;
+        let text = resp.body_mut().with_config().limit(MAX_CDN_SMALL_BODY).read_to_string()
+            .map_err(|e| NetError::Network(e.to_string()))?;
         let v: Value = serde_json::from_str(&text).map_err(|e| NetError::Parse(format!("bad waveform JSON: {e}")))?;
         let samples = waveform_samples(&v);
         if samples.is_empty() {
@@ -1455,7 +1511,7 @@ impl SoundCloudClient {
 
     pub fn my_feed(&self, next: Option<&str>) -> Result<Page<Track>, NetError> {
         let url = match next {
-            Some(n) => n.to_string(),
+            Some(n) => api_url(n)?.to_owned(),
             None => format!("{API_BASE}/me/feed?limit=50&linked_partitioning=1"),
         };
         let v = self.get_json(&url, true)?;
@@ -1464,7 +1520,7 @@ impl SoundCloudClient {
 
     pub fn my_likes(&self, next: Option<&str>) -> Result<Page<Track>, NetError> {
         let url = match next {
-            Some(n) => n.to_string(),
+            Some(n) => api_url(n)?.to_owned(),
             None => format!("{API_BASE}/me/likes?limit=50&linked_partitioning=1"),
         };
         let v = self.get_json(&url, true)?;
@@ -1473,7 +1529,7 @@ impl SoundCloudClient {
 
     pub fn my_playlists(&self, next: Option<&str>) -> Result<Page<Playlist>, NetError> {
         let url = match next {
-            Some(n) => n.to_string(),
+            Some(n) => api_url(n)?.to_owned(),
             None => format!("{API_BASE}/me/playlists?limit=50&linked_partitioning=1"),
         };
         let v = self.get_json(&url, true)?;
@@ -1483,7 +1539,7 @@ impl SoundCloudClient {
     /// Resolve a playable stream plan for a track. DRM-protected, preview-only and unstreamable
     /// tracks return typed errors instead of fake success.
     pub fn resolve_stream(&self, track_id: TrackId) -> Result<StreamPlan, NetError> {
-        let v = self.get_json(&format!("{API_BASE}/tracks/{}", track_id.0), false)?;
+        let v = self.get_viewer_json(&format!("{API_BASE}/tracks/{}", track_id.0))?;
         let access = classify_access(&v);
         match access {
             TrackAccess::Full => {}
@@ -1528,11 +1584,13 @@ impl SoundCloudClient {
             let preset = tr["preset"].as_str().unwrap_or("").to_string();
             let mime = tr["format"]["mime_type"].as_str().unwrap_or("").to_string();
             let protocol = tr["format"]["protocol"].as_str().unwrap_or("").to_ascii_lowercase();
-            let signed = format!(
-                "{tr_url}?client_id={cid}&track_authorization={}",
-                urlencode(&auth)
-            );
-            let resolved = match self.get_json(&signed, false) {
+            if !validate_api_v2_url(tr_url) {
+                last_err = Some(NetError::Parse("invalid transcoding API origin".into()));
+                continue;
+            }
+            let mut signed = url::Url::parse(tr_url).expect("validated transcoding URL");
+            signed.query_pairs_mut().append_pair("client_id", &cid).append_pair("track_authorization", &auth);
+            let resolved = match self.get_json(signed.as_str(), false) {
                 Ok(r) => r,
                 Err(NetError::NotFound) => {
                     last_err = Some(NetError::Unavailable);
@@ -1547,15 +1605,23 @@ impl SoundCloudClient {
                 last_err = Some(NetError::Parse("transcoding response has no url".into()));
                 continue;
             };
+            let media_url = match parse_media_url(media_url) {
+                Ok(u) => u,
+                Err(e) => { last_err = Some(e); continue; }
+            };
             if protocol == "hls" {
-                let text = match self.get_text_raw(media_url) {
+                let (final_url, mut resp) = match self.get_media(&media_url, true) {
+                    Ok(r) => r,
+                    Err(e) => { last_err = Some(e); continue; }
+                };
+                let text = match resp.body_mut().with_config().limit(MAX_META_BODY).read_to_string() {
                     Ok(t) => t,
                     Err(e) => {
-                        last_err = Some(e);
+                        last_err = Some(NetError::Network(e.to_string()));
                         continue;
                     }
                 };
-                match parse_m3u8(media_url, &text) {
+                match parse_m3u8(final_url.as_str(), &text) {
                     Ok(pl) if pl.encrypted => return Err(NetError::DrmProtected),
                     Ok(pl) => {
                         return Ok(StreamPlan {
@@ -1584,22 +1650,44 @@ impl SoundCloudClient {
         Err(last_err.unwrap_or(NetError::Unavailable))
     }
 
-    /// Fetch arbitrary bytes (HLS init/segments, progressive streams, covers) with the browser UA.
-    pub fn get_bytes(&self, url: &str) -> Result<Vec<u8>, NetError> {
-        let mut resp = self.agent.get(url).header("User-Agent", USER_AGENT).call()?;
-        match resp.status().as_u16() {
-            200..=299 => resp.body_mut().read_to_vec().map_err(|e| NetError::Network(e.to_string())),
-            401 | 403 => Err(NetError::Auth),
-            404 => Err(NetError::NotFound),
-            429 => Err(NetError::RateLimited),
-            other => Err(NetError::Network(format!("HTTP {other}"))),
+    /// Manually follow only validated HTTPS media redirects; never attach API credentials.
+    fn get_media(&self, origin: &url::Url, redirects: bool)
+        -> Result<(url::Url, ureq::http::Response<ureq::Body>), NetError>
+    {
+        let mut current = origin.clone();
+        for hop in 0..=5 {
+            let resp = self.media_agent.get(current.as_str()).header("User-Agent", USER_AGENT).call()?;
+            if resp.status().is_success() { return Ok((current, resp)); }
+            if redirects && hop < 5 && matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                let location = resp.headers().get("location").and_then(|h| h.to_str().ok())
+                    .ok_or_else(|| NetError::Parse("missing media redirect location".into()))?;
+                current = media_reference(&current, location, origin)?;
+            } else { return Err(NetError::Network(format!("HTTP {}", resp.status()))); }
         }
+        Err(NetError::Network("media redirect limit".into()))
     }
 
-    pub fn get_text(&self, url: &str) -> Result<String, NetError> {
-        let bytes = self.get_bytes(url)?;
-        String::from_utf8(bytes).map_err(|e| NetError::Parse(format!("invalid utf-8: {e}")))
+    /// Download bytes of an API-resolved media segment or progressive rendition.
+    pub fn get_bytes(&self, raw: &str) -> Result<Vec<u8>, NetError> {
+        let (_, mut resp) = self.get_media(&parse_media_url(raw)?, true)?;
+        read_bytes(resp.body_mut(), MAX_MEDIA_BODY)
     }
+
+    pub fn get_artwork_bytes(&self, raw: &str) -> Result<Vec<u8>, NetError> {
+        let (_, mut resp) = self.get_media(&small_cdn_url(raw, true)?, false)?;
+        read_bytes(resp.body_mut(), MAX_CDN_SMALL_BODY)
+    }
+
+    pub fn get_text(&self, raw: &str) -> Result<String, NetError> {
+        let (_, mut resp) = self.get_media(&parse_media_url(raw)?, true)?;
+        resp.body_mut().with_config().limit(MAX_META_BODY).read_to_string()
+            .map_err(|e| NetError::Network(e.to_string()))
+    }
+
+}
+
+fn read_bytes(body: &mut ureq::Body, limit: u64) -> Result<Vec<u8>, NetError> {
+    body.with_config().limit(limit).read_to_vec().map_err(|e| NetError::Network(e.to_string()))
 }
 
 fn parse_track_page(v: &Value) -> Page<Track> {
@@ -1622,7 +1710,7 @@ fn parse_track_page(v: &Value) -> Page<Track> {
                 .collect()
         })
         .unwrap_or_default();
-    Page { items, next: v["next_href"].as_str().map(str::to_string) }
+    Page { items, next: next_href(v) }
 }
 
 /// Percent-encode a query component (RFC 3986 unreserved set kept as-is).
@@ -1648,6 +1736,111 @@ mod tests {
     use serde_json::json;
 
     const M3U8: &str = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MAP:URI=\"https://cdn.example/aac_96k/init.mp4?expires=1\"\n#EXTINF:10.007800,\nhttps://cdn.example/aac_96k/data000.m4s?x=1\n#EXTINF:10.0,\ndata001.m4s\n#EXTINF:9.5,\n/abs/data002.m4s\n#EXT-X-ENDLIST\n";
+
+    #[test]
+    fn api_origin_is_exact_and_checked_before_transport_or_discovery() {
+        let good = "https://api-v2.soundcloud.com/tracks?limit=2";
+        assert!(validate_api_v2_url(good));
+        let c = SoundCloudClient::new(None);
+        for bad in ["http://api-v2.soundcloud.com/", "https://api-v2.soundcloud.com:443/",
+                    "https://api-v2.soundcloud.com./", "https://api-v2.soundcloud.com.example/",
+                    "https://guest@api-v2.soundcloud.com/", "https://@api-v2.soundcloud.com/"] {
+            assert!(!validate_api_v2_url(bad));
+            assert!(matches!(c.get_json(bad, true), Err(NetError::Parse(_))));
+            assert!(matches!(c.my_feed(Some(bad)), Err(NetError::Parse(_))));
+            assert!(parse_track_page(&serde_json::json!({"next_href": bad})).next.is_none());
+        }
+    }
+
+    #[test]
+    fn anonymous_api_never_sends_stored_token_and_redirects_are_not_followed() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(CLIENT_ID_FILE), "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345").unwrap();
+        let mut c = SoundCloudClient::new(Some(dir.path()));
+        c.route_test_api(addr);
+        c.set_token(Some("fixture-only".into()));
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut request = String::new();
+            loop {
+                if reader.read_line(&mut request).unwrap() == 0 || request.ends_with("\r\n\r\n") { break; }
+            }
+            assert!(!request.to_ascii_lowercase().contains("authorization:"));
+            socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: /ignored\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        assert!(matches!(c.get_json(&format!("{API_BASE}/anonymous"), false),
+            Err(NetError::Network(ref status)) if status.starts_with("HTTP 302")));
+        server.join().unwrap();
+        assert!(c.has_token());
+    }
+
+    #[test]
+    fn media_references_include_init_and_preserve_signed_origin() {
+        let base = "https://media.example/dir/list.m3u8";
+        let origin = parse_media_url(base).unwrap();
+        for good in ["part.m4s", "../other/part.m4s", "https://a.sndcdn.com/s.m4s",
+                     "https://edge.soundcloud.cloud/s.m4s"] {
+            assert!(media_reference(&origin,good,&origin).is_ok());
+        }
+        for bad in ["http://media.example/part", "//unrelated.example/part", "https://user@media.example/part",
+                    "//localhost/part", "//127.0.0.1/part", "//[::1]/part",
+                    "//[::ffff:127.0.0.1]/part", "//10.0.0.1/part",
+                    "//192.168.0.1/part", "//172.20.0.1/part", "//169.254.0.1/part",
+                    "//0.0.0.0/part", "//[::]/part", "//[fc00::1]/part", "//[fe80::1]/part"] {
+            assert!(media_reference(&origin,bad,&origin).is_err());
+            let with_init = format!("#EXTM3U\n#EXT-X-MAP:URI=\"{bad}\"\n#EXTINF:1,\nok.m4s");
+            assert!(parse_m3u8(base,&with_init).is_err());
+        }
+        assert!(small_cdn_url("https://i1.sndcdn.com/image.jpg",true).is_ok());
+        assert!(small_cdn_url("https://a.soundcloud.com/image.jpg",true).is_ok());
+        assert!(small_cdn_url("https://a.soundcloud.com/wave.json",false).is_err());
+        assert!(small_cdn_url("https://sndcdn.com:443/wave.json",false).is_err());
+    }
+
+    #[test]
+    fn timeline_caps_duration_before_adding() {
+        let p = parse_m3u8("https://cdn.example/pl", "#EXTM3U\n#EXTINF:1e308,\na\n#EXTINF:1,\nb").unwrap();
+        assert_eq!(p.segments[0].duration_ms, 86_400_000);
+        assert_eq!(p.segments[1].start_ms, 86_400_000);
+        assert_eq!(p.total_ms, 86_401_000);
+    }
+
+    #[test]
+    fn reply_budget_is_shared_across_the_entire_page() {
+        use serde_json::json;
+        let page = json!({"collection": (1..=101u64).map(|i| json!({
+            "id": i, "replies": (1..=50).map(|j| json!({"id":i*100+j})).collect::<Vec<_>>()
+        })).collect::<Vec<_>>()});
+        assert_eq!(parse_comments_page(&page).comments.len(), MAX_ITEMS);
+    }
+
+    #[test]
+    fn http_body_limit_is_applied_to_decoded_bytes() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        // Both fixtures are small; the gzip fixture expands to 64 harmless text bytes.
+        let gzip: &[u8] = &[31, 139, 8, 0, 0, 0, 0, 0, 2, 10, 139, 136, 160, 12, 0, 0, 123, 171, 42, 242, 64, 0, 0, 0];
+        for (payload, encoding, limit) in [(&b"12345"[..],"",4u64), (gzip,"Content-Encoding: gzip\r\n",32)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut s,_) = listener.accept().unwrap();
+                let mut incoming = [0; 1024];
+                let _ = s.read(&mut incoming).unwrap();
+                write!(s, "HTTP/1.1 200 OK\r\n{encoding}Content-Length: {}\r\nConnection: close\r\n\r\n",payload.len()).unwrap();
+                s.write_all(payload).unwrap();
+            });
+            let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder().proxy(None).build());
+            let mut resp = agent.get(format!("http://{addr}/fixture")).call().unwrap();
+            assert!(read_bytes(resp.body_mut(),limit).is_err());
+            server.join().unwrap();
+        }
+    }
 
     #[test]
     fn m3u8_parses_init_segments_and_timeline() {
@@ -1924,15 +2117,43 @@ mod tests {
         let c = SoundCloudClient::new(None);
         c.set_token(Some("tok".into()));
         assert!(c.has_token());
-        c.mark_token_rejected();
+        assert_eq!(c.reject_token(&c.require_token().unwrap()), NetError::TokenRejected);
         assert!(!c.has_token());
-        assert_eq!(c.require_token(), Err(NetError::TokenRejected));
+        assert!(matches!(c.require_token(), Err(NetError::TokenRejected)));
         c.set_token(Some("new".into()));
         assert!(c.has_token());
-        assert_eq!(c.require_token().as_deref(), Ok("new"));
+        assert_eq!(c.require_token().unwrap().as_str(), "new");
         c.set_token(None);
         assert!(!c.has_token());
-        assert_eq!(c.require_token(), Err(NetError::Auth));
+        assert!(matches!(c.require_token(), Err(NetError::Auth)));
+    }
+
+    #[test]
+    fn stale_rejection_and_clear_cannot_affect_new_generation() {
+        let c = SoundCloudClient::new(None);
+        c.set_token(Some("fixture-a".into()));
+        let a = c.require_token().unwrap();
+        c.set_token(Some("fixture-b".into()));
+        assert_eq!(c.reject_token(&a), NetError::Auth);
+        assert!(!c.token_rejected());
+        assert_eq!(c.credential_state(), (a.generation + 1, true, false));
+        let b = c.require_token().unwrap();
+        assert_eq!(b.as_str(), "fixture-b");
+        assert_eq!(c.reject_token(&b), NetError::TokenRejected);
+        let rejected = c.rejected_token_generation().unwrap();
+        assert_eq!(c.credential_state(), (rejected, false, true));
+        // Re-login using the same token also starts a distinct generation.
+        c.set_token(Some("fixture-b".into()));
+        assert_eq!(c.reject_token(&b), NetError::Auth);
+        assert!(!c.clear_if_rejected(rejected));
+        assert!(c.has_token());
+        let current = c.require_token().unwrap();
+        assert_eq!(c.reject_token(&current), NetError::TokenRejected);
+        let generation = c.rejected_token_generation().unwrap();
+        assert!(c.clear_if_rejected(generation));
+        assert!(!c.token_rejected());
+        assert!(!c.has_token());
+        assert!(c.oauth_token().is_none());
     }
 
     #[test]
@@ -1941,10 +2162,10 @@ mod tests {
         use std::net::TcpListener;
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(CLIENT_ID_FILE), "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345").unwrap();
-        let c = SoundCloudClient::new(Some(dir.path()));
+        let mut c = SoundCloudClient::new(Some(dir.path()));
         c.set_token(Some("fixture-only".into()));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
+        c.route_test_api(listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
             let mut seen = Vec::new();
             for _ in 0..6 {
@@ -1972,7 +2193,7 @@ mod tests {
         let mut expected = Vec::new();
         for (target, path) in targets {
             for (on, method) in [(true, "PUT"), (false, "DELETE")] {
-                c.set_social_at(&base, target, on).unwrap();
+                c.set_social_at(API_BASE, target, on).unwrap();
                 expected.push((method.to_owned(), path.to_owned(), true));
             }
         }
@@ -2008,9 +2229,10 @@ mod tests {
                 stream.flush().unwrap();
             }
         });
-        let c = SoundCloudClient::new(Some(dir.path()));
+        let mut c = SoundCloudClient::new(Some(dir.path()));
         c.set_token(Some("expired".into()));
-        let v = c.get_json(&format!("http://{addr}/public"), false).unwrap();
+        c.route_test_api(addr);
+        let v = c.get_viewer_json(&format!("{API_BASE}/public")).unwrap();
         assert_eq!(v["ok"], true);
         assert!(!c.has_token());
         let headers = seen.lock().unwrap().clone();
@@ -2029,7 +2251,8 @@ mod tests {
                 .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .unwrap();
         });
-        let err = c.get_json(&format!("http://{addr}/me"), true).unwrap_err();
+        c.route_test_api(addr);
+        let err = c.get_json(&format!("{API_BASE}/me"), true).unwrap_err();
         assert_eq!(err, NetError::TokenRejected);
         assert!(!c.has_token());
         server.join().unwrap();

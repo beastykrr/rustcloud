@@ -35,7 +35,7 @@ use parking_lot::Mutex;
 use rc_audio::SharedAudio;
 use rc_core::{EqBandSetting, Failure, PlaybackPhase};
 
-pub use coordinator::{Command, Player, PlayerConfig, PlayerEventOut, PlayerHandle};
+pub use coordinator::{Command, Player, PlayerConfig, PlayerEventOut, PlayerHandle, QueueRemoval};
 pub use online::{SoundCloudFetcher, SoundCloudStreamSource, StreamFetcher};
 pub use queue::{Queue, RepeatMode};
 pub use source::{

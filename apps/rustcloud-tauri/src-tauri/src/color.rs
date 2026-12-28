@@ -82,9 +82,22 @@ pub fn pick_dominant_color(pixels: &[[u8; 3]]) -> [u8; 3] {
     [neutral, neutral, neutral]
 }
 
+/// Fetch and decode with the same network and image boundaries used by the Tauri command.
+pub fn fetch_artwork_color(client: &rc_net::SoundCloudClient, url: &str) -> Result<[u8; 3], String> {
+    let bytes = client.get_artwork_bytes(url).map_err(|e| e.to_string())?;
+    dominant_color_from_image(&bytes)
+}
+
 /// Decode JPEG/PNG bytes, downscale to 24×24 and pick the dominant colour.
 pub fn dominant_color_from_image(bytes: &[u8]) -> Result<[u8; 3], String> {
-    let img = image::load_from_memory(bytes).map_err(|e| format!("Не удалось декодировать обложку: {e}"))?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format().map_err(|e| e.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(32 << 20);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|e| format!("Не удалось декодировать обложку: {e}"))?;
     let small = img.resize_exact(24, 24, image::imageops::FilterType::Triangle).to_rgb8();
     let pixels: Vec<[u8; 3]> = small.pixels().map(|p| p.0).collect();
     Ok(pick_dominant_color(&pixels))
@@ -137,5 +150,15 @@ mod tests {
         assert!(c[1] > c[0] && c[1] > c[2], "expected green dominant, got {c:?}");
         assert!(c[1] > 120);
         assert!(dominant_color_from_image(b"not an image").is_err());
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    #[test]
+    fn rejects_images_wider_than_4096() {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(4097, 1).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        assert!(super::dominant_color_from_image(bytes.get_ref()).is_err());
     }
 }

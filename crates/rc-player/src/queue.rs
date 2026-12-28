@@ -132,6 +132,11 @@ impl Queue {
         self.entries.iter().map(|e| e.source.label()).collect()
     }
 
+    /// Catalog track ids in queue order; repeated tracks retain their separate positions.
+    pub(crate) fn catalog_track_ids(&self) -> Vec<u64> {
+        self.entries.iter().map(|e| e.source.catalog_track_id()).collect()
+    }
+
     /// Stable ids of every entry, in queue order.
     pub fn entry_ids(&self) -> Vec<u64> {
         self.entries.iter().map(|e| e.id).collect()
