@@ -2,6 +2,8 @@
 
 # RustCloud
 
+Maintainer: [@beastykrr](https://github.com/beastykrr).
+
 RustCloud is an unofficial SoundCloud desktop client for Windows x64. A Rust audio engine plays through WASAPI; a Tauri v2 window displays the library, waveform and playback controls.
 
 ## Install

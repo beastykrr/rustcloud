@@ -2,6 +2,8 @@
 
 # RustCloud
 
+Супровід проєкту: [@beastykrr](https://github.com/beastykrr).
+
 RustCloud — неофіційний настільний клієнт SoundCloud для Windows x64. Рушій на Rust відтворює звук через WASAPI, а вікно Tauri v2 показує бібліотеку, хвильову форму та елементи керування.
 
 ## Установлення
