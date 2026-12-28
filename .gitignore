@@ -28,3 +28,21 @@ apps/rustcloud-tauri/src-tauri/gen/
 /context-mode/
 /frontend-design/
 /i18n-l10n/
+
+# Release output and local-only state (never publish)
+dist/
+dist-release/
+data/
+settings.json
+portable.txt
+.env*
+*.tmp
+*.temp
+~$*
+/AGENTS.md
+/.codex/
+/.claude/
+*.pfx
+*.p12
+*.key
+*.pem

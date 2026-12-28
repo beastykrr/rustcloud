@@ -4254,7 +4254,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "rc-audio"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cpal",
  "crossbeam-channel",
@@ -4266,7 +4266,7 @@ dependencies = [
 
 [[package]]
 name = "rc-cache"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "crc32fast",
  "parking_lot 0.13.0",
@@ -4280,7 +4280,7 @@ dependencies = [
 
 [[package]]
 name = "rc-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4288,7 +4288,7 @@ dependencies = [
 
 [[package]]
 name = "rc-i18n"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "sys-locale",
  "unic-langid",
@@ -4296,11 +4296,11 @@ dependencies = [
 
 [[package]]
 name = "rc-integrations"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "rc-net"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "parking_lot 0.13.0",
  "rc-core",
@@ -4315,7 +4315,7 @@ dependencies = [
 
 [[package]]
 name = "rc-player"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "crossbeam-channel",
  "parking_lot 0.13.0",
@@ -4332,11 +4332,11 @@ dependencies = [
 
 [[package]]
 name = "rc-plugin"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "rc-theme"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "crossbeam-channel",
  "egui",
@@ -4527,7 +4527,7 @@ dependencies = [
 
 [[package]]
 name = "rustcloud"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "crossbeam-channel",
  "eframe",
@@ -4547,7 +4547,7 @@ dependencies = [
 
 [[package]]
 name = "rustcloud-tauri"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.21.7",
  "image",
